@@ -1,0 +1,14 @@
+{
+  "name": "Fast Skills",
+  "identifier": "dev.fastskills.desktop",
+  "version": "0.2.0",
+  "out": "build",
+  "icon": "resources/icon.png",
+  "macos": { "signingIdentity": "-" },
+  "linux": {
+    "webview": false,
+    "comment": "Manage individual agent skills with shared storage and links",
+    "depends": { "deb": ["git", "libayatana-appindicator3-1"], "rpm": ["git", "libayatana-appindicator-gtk3"], "arch": ["git", "libayatana-appindicator"] },
+    "formats": ["deb", "rpm", "pkgbuild"]
+  }
+}

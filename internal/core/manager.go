@@ -1,0 +1,431 @@
+package core
+
+import (
+	"context"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+)
+
+type Options struct{ Root, Home string }
+type Manager struct{ store Store }
+
+func New(options Options) (*Manager, error) {
+	var err error
+	if options.Home == "" {
+		options.Home, err = os.UserHomeDir()
+		if err != nil {
+			return nil, err
+		}
+	}
+	if options.Home, err = filepath.Abs(options.Home); err != nil {
+		return nil, err
+	}
+	if options.Root == "" {
+		options.Root = filepath.Join(options.Home, ".fast-skills")
+	}
+	if options.Root, err = expandPath(options.Root, options.Home); err != nil {
+		return nil, err
+	}
+	m := &Manager{store: Store{Root: options.Root, Home: options.Home, File: filepath.Join(options.Root, "config.json")}}
+	m.migrateLegacySharedRoot()
+	return m, nil
+}
+
+// migrateLegacySharedRoot seamlessly migrates installations whose managed skills were
+// previously stored in ~/.agents/skills into the dedicated ~/.fast-skills/skills folder,
+// converting all associated Code Agent directories (including Codex) to clean symlinks.
+func (m *Manager) migrateLegacySharedRoot() {
+	if _, err := os.Stat(m.store.File); err != nil {
+		return
+	}
+	legacyRoot, err := canonicalPath(filepath.Join(m.store.Home, ".agents", "skills"))
+	if err != nil {
+		return
+	}
+	managedRoot, err := canonicalPath(m.managedSkillsRoot())
+	if err != nil || managedRoot == legacyRoot {
+		return
+	}
+	cfg, err := m.store.Read()
+	if err != nil {
+		return
+	}
+	needsMigration := false
+	for _, src := range cfg.Sources {
+		if src.SharedPath != "" && inside(legacyRoot, src.SharedPath) {
+			needsMigration = true
+			break
+		}
+	}
+	if !needsMigration {
+		return
+	}
+
+	_ = m.store.update(func(config *Config, _ *transaction) error {
+		if err := os.MkdirAll(managedRoot, 0o755); err != nil {
+			return err
+		}
+		movedBySource := map[string]string{} // sourceID -> new managed path
+		legacyBySource := map[string]string{}
+		for i := range config.Sources {
+			src := &config.Sources[i]
+			if src.SharedPath == "" || !inside(legacyRoot, src.SharedPath) {
+				continue
+			}
+			oldPath := src.SharedPath
+			name := src.SkillName
+			if name == "" {
+				name = filepath.Base(oldPath)
+			}
+			newPath := filepath.Join(managedRoot, name)
+			info, lErr := lstat(oldPath)
+			if lErr != nil || info == nil {
+				continue
+			}
+			if _, statErr := os.Stat(newPath); os.IsNotExist(statErr) {
+				if info.Mode()&os.ModeSymlink != 0 && src.Storage == "git-link" && src.SharedTarget != "" {
+					if err := dirLink(src.SharedTarget, newPath); err != nil {
+						return err
+					}
+				} else {
+					realOld, rErr := filepath.EvalSymlinks(oldPath)
+					if rErr != nil {
+						continue
+					}
+					if err := replaceDirAtomic(realOld, newPath); err != nil {
+						return err
+					}
+				}
+			}
+			src.SharedPath = newPath
+			if src.Type == "local" && (src.Path == oldPath || inside(legacyRoot, src.Path)) {
+				src.Path = newPath
+				src.OriginPath = newPath
+				src.Storage = "existing"
+			}
+			movedBySource[src.ID] = newPath
+			legacyBySource[src.ID] = oldPath
+		}
+
+		// Track which legacy paths are actually installed on an agent (e.g. Codex)
+		installedLegacy := map[string]bool{}
+		for i := range config.Installs {
+			ins := &config.Installs[i]
+			newTarget, ok := movedBySource[ins.SourceID]
+			if !ok {
+				continue
+			}
+			oldTarget := legacyBySource[ins.SourceID]
+			if ins.Path == oldTarget {
+				installedLegacy[oldTarget] = true
+				// Convert former native ~/.agents/skills/<name> directory into a clean symlink -> ~/.fast-skills/skills/<name>
+				_ = os.RemoveAll(ins.Path)
+				if err := dirLink(newTarget, ins.Path); err == nil {
+					ins.Kind = "symlink"
+					ins.Target = newTarget
+				}
+			} else if ins.Kind == "symlink" && ins.Target == oldTarget {
+				if err := atomicLink(newTarget, ins.Path); err == nil {
+					ins.Target = newTarget
+				}
+			}
+		}
+
+		// Remove leftover copies in ~/.agents/skills/<name> that were never installed to Codex
+		for srcID, oldPath := range legacyBySource {
+			if installedLegacy[oldPath] {
+				continue
+			}
+			newPath := movedBySource[srcID]
+			if _, err := os.Stat(filepath.Join(newPath, "SKILL.md")); err == nil {
+				if info, lErr := lstat(oldPath); lErr == nil && info != nil {
+					_ = os.RemoveAll(oldPath)
+				}
+			}
+		}
+
+		for i := range config.Agents {
+			if config.Agents[i].ID == "codex" && config.Agents[i].Name == "Codex / 共享目录" {
+				config.Agents[i].Name = "Codex (.agents)"
+			}
+		}
+		record(config, "migrate.managed_root", "已将受管技能统一迁移至 ~/.fast-skills/skills，所有关联 Agent 已切换为软链接。", nil)
+		return nil
+	})
+}
+
+func FromEnvironment(root string) (*Manager, error) {
+	if root == "" {
+		root = os.Getenv("FAST_SKILLS_HOME")
+	}
+	return New(Options{Root: root, Home: os.Getenv("FAST_SKILLS_USER_HOME")})
+}
+
+func (m *Manager) sourceRoot(source Source) string {
+	if source.Type == "local" {
+		return source.Path
+	}
+	return filepath.Join(m.store.Root, "sources", source.ID, "current")
+}
+func (m *Manager) repoRoot(source Source) string {
+	return filepath.Join(m.store.Root, "sources", source.ID, "repo")
+}
+
+func checkSharedLink(source Source) error {
+	if source.Storage != "git-link" {
+		return nil
+	}
+	target, err := linkTarget(source.SharedPath)
+	if err != nil || target != source.SharedTarget {
+		return problem("SHARED_LINK_CHANGED", "共享技能路径已被外部修改，请检查："+source.SharedPath)
+	}
+	return nil
+}
+
+func (m *Manager) sourceSkills(source Source) (ScanResult, error) {
+	root := m.sourceRoot(source)
+	if source.SkillPath == nil {
+		return ScanSkills(root, source.Type == "local", 12)
+	}
+	if err := checkSharedLink(source); err != nil {
+		return ScanResult{}, err
+	}
+	origin := filepath.Join(root, filepath.FromSlash(*source.SkillPath))
+	if !inside(root, origin) {
+		return ScanResult{}, problem("UNSAFE_SKILL", "技能路径超出来源目录。")
+	}
+	directory := origin
+	if source.SharedPath != "" {
+		directory = source.SharedPath
+	}
+	result, err := ScanSkills(directory, source.Type == "local", 0)
+	for i := range result.Skills {
+		result.Skills[i].RelativePath = *source.SkillPath
+	}
+	return result, err
+}
+
+func (m *Manager) catalog(config Config) ([]Source, []Skill) {
+	sources, skills := []Source{}, []Skill{}
+	for _, source := range config.Sources {
+		result, err := m.sourceSkills(source)
+		source.Available = err == nil
+		source.Warnings = result.Warnings
+		if err != nil {
+			source.SkillCount = 0
+			source.Error = "无法读取技能：" + err.Error()
+		} else {
+			source.SkillCount = len(result.Skills)
+			for _, skill := range result.Skills {
+				skill.ID = source.ID + ":" + skill.RelativePath
+				skill.SourceID, skill.SourceName, skill.SourceType = source.ID, source.Name, source.Type
+				skills = append(skills, skill)
+			}
+		}
+		sources = append(sources, source)
+	}
+	return sources, skills
+}
+
+func installationStatus(install Install) (string, error) {
+	info, err := lstat(install.Path)
+	if err != nil {
+		return "", err
+	}
+	if info == nil {
+		return "missing", nil
+	}
+	if install.Kind == "native" {
+		real, a := filepath.EvalSymlinks(install.Path)
+		target, b := filepath.EvalSymlinks(install.Target)
+		if a == nil && b == nil && (info.IsDir() || info.Mode()&os.ModeSymlink != 0) && real == target {
+			return "native", nil
+		}
+		return "conflict", nil
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		return "conflict", nil
+	}
+	target, err := linkTarget(install.Path)
+	if err != nil {
+		return "", err
+	}
+	if target != install.Target {
+		return "conflict", nil
+	}
+	marker, err := os.Stat(filepath.Join(install.Path, "SKILL.md"))
+	if os.IsNotExist(err) {
+		return "broken", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if marker.Mode().IsRegular() {
+		return "linked", nil
+	}
+	return "broken", nil
+}
+
+func (m *Manager) managedSkillsRoot() string {
+	return filepath.Join(m.store.Root, "skills")
+}
+
+func (m *Manager) Snapshot() (State, error) {
+	config, err := m.store.Read()
+	if err != nil {
+		return State{}, err
+	}
+	sources, skills := m.catalog(config)
+	config.Sources = sources
+	for i := range config.Installs {
+		config.Installs[i].Status, err = installationStatus(config.Installs[i])
+		if err != nil {
+			return State{}, err
+		}
+	}
+	for i := range config.Agents {
+		config.Agents[i].InstallCount = 0
+		info, statErr := os.Stat(config.Agents[i].Path)
+		config.Agents[i].Exists = statErr == nil && info.IsDir()
+		for _, install := range config.Installs {
+			if install.AgentID == config.Agents[i].ID {
+				config.Agents[i].InstallCount++
+			}
+		}
+		config.Agents[i].Detected = m.detectAgentInstalled(config.Agents[i])
+	}
+	return State{Config: config, Skills: skills, Root: m.store.Root, SharedRoot: m.managedSkillsRoot()}, nil
+}
+
+// detectAgentInstalled scans the local machine to check whether a Code Agent is actually
+// present (skills dir exists, parent config root exists, active installs exist, CLI binary
+// or macOS app bundle exists, or it is a user-added custom agent).
+func (m *Manager) detectAgentInstalled(agent Agent) bool {
+	if agent.InstallCount > 0 || agent.Exists {
+		return true
+	}
+	// Check parent config directory (e.g. ~/.claude, ~/.gemini/config, ~/.gemini/antigravity-cli)
+	parent := filepath.Dir(filepath.Clean(agent.Path))
+	homeClean := filepath.Clean(m.store.Home)
+	if parent != "" && parent != homeClean && parent != string(filepath.Separator) {
+		if info, err := os.Stat(parent); err == nil && info.IsDir() {
+			return true
+		}
+	}
+	// User-added custom agents (not in built-in catalog) are always shown
+	isBuiltIn := false
+	for _, def := range DefaultAgents(m.store.Home) {
+		if def.ID == agent.ID {
+			isBuiltIn = true
+			break
+		}
+	}
+	if !isBuiltIn {
+		return true
+	}
+	// Probe well-known CLI binaries and macOS app bundles for built-in agents
+	switch agent.ID {
+	case "claude":
+		return hasCLI(m.store.Home, "claude")
+	case "codex", "codex-legacy":
+		return hasCLI(m.store.Home, "codex")
+	case "antigravity":
+		if runtime.GOOS == "darwin" {
+			if _, err := os.Stat("/Applications/Antigravity.app"); err == nil {
+				return true
+			}
+		}
+		return hasCLI(m.store.Home, "agy")
+	case "antigravity-cli":
+		return hasCLI(m.store.Home, "agy")
+	case "qoder":
+		if runtime.GOOS == "darwin" {
+			if _, err := os.Stat("/Applications/Qoder.app"); err == nil {
+				return true
+			}
+		}
+		return hasCLI(m.store.Home, "qoder")
+	}
+	return false
+}
+
+func hasCLI(home, bin string) bool {
+	if _, err := exec.LookPath(bin); err == nil {
+		return true
+	}
+	for _, dir := range []string{filepath.Join(home, ".local", "bin"), "/opt/homebrew/bin", "/usr/local/bin"} {
+		if info, err := os.Stat(filepath.Join(dir, bin)); err == nil && !info.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) ReadSkill(id string) (Skill, string, error) {
+	state, err := m.Snapshot()
+	if err != nil {
+		return Skill{}, "", err
+	}
+	skill, err := findByID(state.Skills, id, func(s Skill) string { return s.ID }, "技能")
+	if err != nil {
+		return Skill{}, "", err
+	}
+	file, err := os.Open(filepath.Join(skill.Path, "SKILL.md"))
+	if err != nil {
+		return Skill{}, "", err
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, (1<<20)+1))
+	if err != nil {
+		return Skill{}, "", err
+	}
+	if len(data) > 1<<20 {
+		return Skill{}, "", problem("INVALID_SKILL", "SKILL.md 超过 1 MB。")
+	}
+	return skill, string(data), nil
+}
+
+func (m *Manager) InspectSource(ctx context.Context, input SourceInput) (ScanResult, error) {
+	if input.Type == "local" {
+		directory, err := expandPath(input.Path, m.store.Home)
+		if err != nil {
+			return ScanResult{}, err
+		}
+		return ScanSkills(directory, true, 12)
+	}
+	if input.Type != "git" {
+		return ScanResult{}, problem("INVALID_INPUT", "来源类型必须为 local 或 git。")
+	}
+	remote, err := NormalizeRemote(input.URL)
+	if err != nil {
+		return ScanResult{}, err
+	}
+	if input.Branch != "" {
+		if err = validateBranch(ctx, input.Branch); err != nil {
+			return ScanResult{}, err
+		}
+	}
+	tmp, err := os.MkdirTemp("", "fast-skills-inspect-*")
+	if err != nil {
+		return ScanResult{}, err
+	}
+	defer os.RemoveAll(tmp)
+	repo := filepath.Join(tmp, "repo")
+	args := []string{"clone", "--single-branch", "--depth", "1"}
+	if input.Branch != "" {
+		args = append(args, "--branch", input.Branch)
+	}
+	args = append(args, "--", remote, repo)
+	if _, err = git(ctx, "", args...); err != nil {
+		return ScanResult{}, err
+	}
+	result, err := ScanSkills(repo, false, 12)
+	if err != nil {
+		return result, err
+	}
+	result.Branch, err = git(ctx, repo, "symbolic-ref", "--short", "HEAD")
+	return result, err
+}

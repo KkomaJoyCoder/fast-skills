@@ -1,0 +1,11 @@
+.fast-skills/
+.DS_Store
+coverage/
+*.log
+__pycache__/
+.tools/
+.artifacts/
+.mygo/
+build/
+
+node_modules/

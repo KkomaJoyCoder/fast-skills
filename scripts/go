@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+task_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+export GOMODCACHE="${GOMODCACHE:-$task_root/.tools/gomodcache}"
+export GOCACHE="${GOCACHE:-$task_root/.tools/gocache}"
+export GOPATH="${GOPATH:-$task_root/.tools/gopath}"
+export GOTOOLCHAIN=local
+if [ -x "$task_root/.tools/go/bin/go" ]; then
+  exec "$task_root/.tools/go/bin/go" "$@"
+fi
+exec go "$@"
