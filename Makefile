@@ -1,6 +1,7 @@
 GO := ./scripts/go
+UPDATE_KEY_FILE ?= $(HOME)/Library/Application Support/mygo/update-keys/mygo-update.key
 
-.PHONY: bootstrap dev cli cross-cli build cross-build test check e2e smoke
+.PHONY: bootstrap dev cli cross-cli build release cross-build test check e2e smoke
 
 bootstrap:
 	python3 scripts/bootstrap-go.py
@@ -13,7 +14,17 @@ cli:
 
 build: cli
 	$(GO) run ./cmd/icon
-	GOFLAGS=-tags=mygo_nowebview $(GO) tool mygo build
+	@if [ -n "$$MYGO_UPDATER_PRIVATE_KEY" ]; then \
+		GOFLAGS=-tags=mygo_nowebview $(GO) tool mygo build; \
+	elif [ -f "$(UPDATE_KEY_FILE)" ]; then \
+		MYGO_UPDATER_PRIVATE_KEY="$$(cat "$(UPDATE_KEY_FILE)")" GOFLAGS=-tags=mygo_nowebview $(GO) tool mygo build; \
+	else \
+		GOFLAGS=-tags=mygo_nowebview $(GO) tool mygo build; \
+	fi
+
+release: cli
+	$(GO) run ./cmd/icon
+	MYGO_UPDATER_PRIVATE_KEY="$${MYGO_UPDATER_PRIVATE_KEY:-$$(cat "$(UPDATE_KEY_FILE)")}" GOFLAGS=-tags=mygo_nowebview $(GO) tool mygo build -upload
 
 cross-cli:
 	set -e; for task_platform in darwin/arm64 darwin/amd64 windows/amd64 linux/amd64; do \

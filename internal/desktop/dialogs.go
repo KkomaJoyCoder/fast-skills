@@ -28,6 +28,8 @@ func (a *app) dialogView(c *ui.Context) {
 		a.vaultConflictDialog(c)
 	case "detail":
 		a.detailDrawer(c)
+	case "delete-skill":
+		a.deleteSkillDialog(c)
 	case "confirm":
 		ui.Text(c, a.confirmTitle).FontSize(19).Bold().TextColor(colText1)
 		ui.Text(c, a.confirmText).FontSize(13.5).TextColor(colText2)
@@ -62,37 +64,127 @@ func (a *app) detailDrawer(c *ui.Context) {
 		ui.Text(c, a.detail.Description).FontSize(13).TextColor(colText2)
 	}
 
-	// Connected Agents summary pills
-	ui.Row(c).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
-		ui.Text(c, "已连接：").FontSize(12).TextColor(colText3)
-		linked := 0
-		for _, ag := range a.state.Agents {
-			if ins := a.installFor(a.detail.ID, ag.ID); ins != nil {
-				linked++
-				if ins.Status == "broken" {
-					statusPill(c, ag.Name+" · 失效", svgAlert, colDanger, colDangerSoft)
-				} else {
-					statusPill(c, ag.Name, svgCheck, colAccent, colAccentSoft)
-				}
-			}
+	if a.detailTab == "" {
+		a.detailTab = "md"
+	}
+	linkedCount := 0
+	for _, ag := range a.state.Agents {
+		if a.installFor(a.detail.ID, ag.ID) != nil {
+			linkedCount++
 		}
-		if linked == 0 {
-			ui.Text(c, "尚未安装到任何 Agent").FontSize(12).TextColor(colText3)
-		}
+	}
+	segmentedTabs(c, "detail-tabs", &a.detailTab, []tabOption{
+		{id: "md", label: "SKILL.md 预览"},
+		{id: "agents", label: "Agent 挂载", badge: fmt.Sprintf("%d", linkedCount)},
 	})
 
-	ui.Text(c, "SKILL.md 内容").FontSize(12).Bold().TextColor(colText3)
-	ui.TextArea(c.Key("skill-content"), &a.content).Label("SKILL.md 内容").ReadOnly(true).Grow(1).MinHeight(240)
+	if a.detailTab == "agents" {
+		ui.Scroll(c.Key("detail-agents-scroll")).Grow(1).FillWidth().Gap(8).Children(func() {
+			for _, ag := range a.state.Agents {
+				ins := a.installFor(a.detail.ID, ag.ID)
+				if !ag.Detected && ins == nil {
+					continue
+				}
+				ui.Row(c.Key("detail-ag-"+ag.ID)).FillWidth().Padding(10, 12).Radius(10).Background(colBgSubtle).Border(1, colLine).Gap(10).AlignItems(ui.Center).Children(func() {
+					ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+						ui.Text(c, ag.Name).FontSize(13).Bold().TextColor(colText1).SingleLine()
+						ui.Text(c, ag.Path).FontSize(11).TextColor(colText3).SingleLine()
+					})
+					if ins != nil {
+						if ins.Status == "broken" {
+							statusPill(c, "链接失效", svgAlert, colDanger, colDangerSoft)
+						} else {
+							statusPill(c, "已挂载", svgCheck, colAccent, colAccentSoft)
+						}
+						if dangerGhostButton(c, "detail-uninst-"+ag.ID, "卸载", a.busy).Clicked() {
+							id, agName, skName := ins.ID, ag.Name, a.detail.Name
+							a.ask("卸载技能", "确认从「"+agName+"」移除「"+skName+"」的受管连接？技能源文件保留。", func() {
+								a.work("卸载技能", func() (any, error) { return nil, a.manager.Uninstall([]string{id}) }, func(any) { a.modal = false })
+							})
+						}
+					} else {
+						statusPill(c, "未挂载", nil, colText3, colBgSurface)
+						if subtleButton(c, "detail-inst-"+ag.ID, "挂载", nil, a.busy).Clicked() {
+							a.openInstallWithAgent(a.detail.ID, ag.ID)
+						}
+					}
+				})
+			}
+		})
+	} else {
+		ui.TextArea(c.Key("skill-content"), &a.content).Label("SKILL.md 内容").ReadOnly(true).Grow(1).MinHeight(240)
+	}
 
-	ui.Row(c).Gap(10).Justify(ui.End).AlignItems(ui.Center).Children(func() {
+	ui.Row(c).Gap(10).FillWidth().AlignItems(ui.Center).Children(func() {
+		if dangerGhostButton(c, "detail-delete", "删除托管", a.busy).Clicked() {
+			a.openDeleteSkill(a.detail.Name)
+		}
+		ui.Spacer(c)
 		if subtleButton(c, "open-skill-folder", "打开技能目录", svgFolder, a.busy).Clicked() {
 			a.openFolder(a.detail.Path)
 		}
-		if subtleButton(c, "detail-install", "安装到 Agent", svgLink, a.busy).Clicked() {
+		if subtleButton(c, "detail-install", "管理 Agent 连接", svgLink, a.busy).Clicked() {
 			a.openInstall([]string{a.detail.ID})
 		}
 		if limeButton(c, "detail-close", "完成", nil, false).Clicked() {
 			a.modal = false
+		}
+	})
+}
+
+func (a *app) deleteSkillDialog(c *ui.Context) {
+	name := a.deleteSkillName
+	hasVault := a.state.Vault != nil
+
+	ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+		ui.Row(c).Size(36, 36).Radius(10).Background(colDangerSoft).Border(1, colDangerBorder).Center().Shrink(0).Children(func() {
+			ui.Icon(c, svgAlert).Size(18, 18).TextColor(colDanger)
+		})
+		ui.Column(c).Grow(1).Gap(2).Children(func() {
+			ui.Text(c, "删除托管技能「"+name+"」").FontSize(18).Bold().TextColor(colText1)
+			ui.Text(c, "此操作需要二次确认，请核对影响范围后勾选确认框。").FontSize(12).TextColor(colText2)
+		})
+	})
+
+	ui.Column(c).FillWidth().Padding(14, 16).Gap(6).Radius(10).Background(colDangerSoft).Border(1, colDangerBorder).Children(func() {
+		ui.Text(c, "• 卸载本机所有 Agent 目录中指向「"+name+"」的受管软链接").FontSize(12.5).TextColor(colText1)
+		ui.Text(c, "• 先自动备份本机副本（可在「操作记录」页恢复），再移除本机托管目录").FontSize(12.5).TextColor(colText1)
+		if hasVault {
+			ui.Text(c, "• 同步从远端托管仓库删除该技能；其他设备下次同步时将自动备份后移除").FontSize(12.5).Bold().TextColor(colDanger)
+		}
+	})
+
+	checkLabel := "我已确认删除本机托管技能「" + name + "」并卸载各 Agent 软链接（保留备份）"
+	if hasVault {
+		checkLabel = "我已确认删除「" + name + "」，并同步从远端托管仓库及其他设备移除（均保留备份）"
+	}
+	ui.Checkbox(c.Key("delete-skill-confirm"), &a.deleteConfirmChecked, checkLabel).Disabled(a.busy)
+
+	a.notice(c)
+
+	ui.Row(c).Gap(10).Justify(ui.End).AlignItems(ui.Center).Children(func() {
+		if subtleButton(c, "delete-cancel", "取消", nil, a.busy).Clicked() {
+			a.modal = false
+		}
+		if dangerButton(c, "delete-confirm", "确认删除", svgAlert, a.busy || !a.deleteConfirmChecked).Clicked() {
+			target := name
+			syncRemote := hasVault
+			a.work("删除托管技能", func() (any, error) {
+				if err := a.manager.DeleteManagedSkill(a.ctx, target, syncRemote); err != nil {
+					return nil, err
+				}
+				var diffs []core.VaultSkillDiff
+				if syncRemote {
+					diffs, _ = a.manager.VaultStatus(a.ctx)
+				}
+				return diffs, nil
+			}, func(value any) {
+				if diffs, ok := value.([]core.VaultSkillDiff); ok && diffs != nil {
+					a.vaultDiffs = diffs
+				}
+				a.modal = false
+				a.message = "已删除托管技能「" + target + "」（旧副本已备份）。"
+			})
 		}
 	})
 }
@@ -316,7 +408,7 @@ func (a *app) addDialog(c *ui.Context) {
 				ui.Checkbox(c.Key("source-auto"), &a.add.auto, "启用这个技能的自动更新").Disabled(a.busy)
 			}
 			if a.state.Vault != nil {
-				ui.Checkbox(c.Key("enroll-vault"), &a.add.enrollVault, "同时推送到我的个人托管仓库（同步给其他机器）").Disabled(a.busy)
+				ui.Checkbox(c.Key("enroll-vault"), &a.add.enrollVault, "立即同步至个人托管仓库（定时任务也会自动同步全部托管技能）").Disabled(a.busy)
 			}
 			ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, "显示名称（可选）").Width(120).FontSize(12.5).TextColor(colText2)
@@ -343,8 +435,10 @@ func (a *app) addDialog(c *ui.Context) {
 			if err != nil {
 				return nil, err
 			}
+			a.reportProgress("自动挂载 Agent", "正在为已启用的 Agent 创建软链接…", 0.62)
+			_, _ = a.manager.ReconcileAutoMounts()
 			if enroll && src.SkillName != "" {
-				a.reportProgress("推送到个人托管仓库", "正在同步「"+src.SkillName+"」至远端仓库…", 0.78)
+				a.reportProgress("推送到个人托管仓库", "正在同步「"+src.SkillName+"」至远端仓库…", 0.82)
 				_, _ = a.manager.EnrollSkillsToVault(a.ctx, []string{src.SkillName})
 			}
 			a.reportProgress("完成", "正在刷新技能库…", 0.95)

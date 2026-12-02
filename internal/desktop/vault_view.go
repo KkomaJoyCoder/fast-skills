@@ -482,7 +482,17 @@ func (a *app) syncVault(only []string) {
 			d []core.VaultSkillDiff
 		})
 		a.vaultDiffs = res.d
-		a.message = fmt.Sprintf("同步完成：推送 %d 项，拉取 %d 项，冲突 %d 项。", len(res.s.Pushed), len(res.s.Pulled), len(res.s.Conflicts))
+		msg := fmt.Sprintf("同步完成：推送 %d 项，拉取 %d 项", len(res.s.Pushed), len(res.s.Pulled))
+		if len(res.s.Deleted) > 0 {
+			msg += fmt.Sprintf("，移除 %d 项", len(res.s.Deleted))
+		}
+		if len(res.s.Conflicts) > 0 {
+			msg += fmt.Sprintf("，冲突 %d 项", len(res.s.Conflicts))
+		}
+		if res.s.Mounted > 0 {
+			msg += fmt.Sprintf("，自动挂载 %d 个 Agent 软链", res.s.Mounted)
+		}
+		a.message = msg + "。"
 	})
 }
 
@@ -491,7 +501,7 @@ func (a *app) vaultPendingCounts() (push, pull, conflict int) {
 		switch d.Status {
 		case "push":
 			push++
-		case "pull":
+		case "pull", "delete-local":
 			pull++
 		case "conflict":
 			conflict++
@@ -508,10 +518,12 @@ func vaultStatusPill(c *ui.Context, st string) {
 		statusPill(c, "本机较新 · 待推送", svgUp, colBlue, colBlueSoft)
 	case "pull":
 		statusPill(c, "远端较新 · 待拉取", svgDown, colWarn, colWarnSoft)
+	case "delete-local":
+		statusPill(c, "远端已删 · 待清理", svgAlert, colDanger, colDangerSoft)
 	case "conflict":
 		statusPill(c, "双端冲突", svgAlert, colDanger, colDangerSoft)
 	default:
-		statusPill(c, "仅本机", svgLock, colText2, colBgSubtle)
+		statusPill(c, "待同步", svgCloud, colText2, colBgSubtle)
 	}
 }
 
@@ -532,12 +544,12 @@ func (a *app) vaultView(c *ui.Context) {
 	}
 
 	v := a.state.Vault
+	if a.vaultTab == "" {
+		a.vaultTab = "queue"
+	}
 	pushN, pullN, conflictN := a.vaultPendingCounts()
-	a.heading(c, "托管与多机同步", "基于 Base / Local / Remote 三方内容哈希判断哪台机器最新，推送新版并自动更新旧机器。", func() {
-		if subtleButton(c, "vault-reconfigure", "重新配置仓库", svgKey, a.busy).Clicked() {
-			a.openVaultWizard()
-		}
-		if subtleButton(c, "vault-check", "检查同步状态", svgRefresh, a.busy).Clicked() {
+	a.heading(c, "托管与多机同步", fmt.Sprintf("每 %d 分钟自动同步：比较文件真实修改时间，最新上传、最旧备份后下载，并自动挂载到已启用 Agent。", a.state.Settings.IntervalMinutes), func() {
+		if subtleButton(c, "vault-check", "检查状态", svgRefresh, a.busy).Clicked() {
 			a.refreshVaultStatus()
 		}
 		syncLabel := "立即同步"
@@ -549,87 +561,109 @@ func (a *app) vaultView(c *ui.Context) {
 		}
 	})
 
-	// Vault Info Card
-	ui.Column(c).FillWidth().Padding(18, 20).Gap(12).Radius(14).Background(colBgSurface).Border(1, colLine).InsetShadow(0, 1, 0, 0, colInsetHighlight).Children(func() {
-		ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
-			ui.Row(c).Size(40, 40).Radius(10).Background(colAccentSoft).Border(1, colAccentBorder).Center().Shrink(0).Children(func() {
-				ui.Icon(c, svgCloud).Size(20, 20).TextColor(colAccent)
-			})
-			ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
-				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, v.Host+"/"+v.Owner+"/"+v.Repo).FontSize(15.5).Bold().TextColor(colText1).SingleLine()
-					statusPill(c, strings.ToUpper(v.Provider), nil, colAccent, colAccentSoft)
-					authLabel := "SSH 认证"
-					if v.AuthMethod == "token" {
-						authLabel = "Token 钥匙串认证"
-					} else if v.AuthMethod == "https-credential" {
-						authLabel = "本机 Git HTTPS 凭据"
-					}
-					statusPill(c, authLabel, svgKey, colText2, colBgSubtle)
-				})
-				last := v.LastSyncAt
-				if last == "" {
-					last = "尚未同步"
-				}
-				ui.Text(c, fmt.Sprintf("分支 %s  ·  本机设备：%s  ·  上次同步：%s", v.Branch, v.MachineName, last)).FontSize(12).TextColor(colText3).SingleLine()
-			})
-			if conflictN > 0 {
-				statusPill(c, fmt.Sprintf("%d 项双端冲突", conflictN), svgAlert, colDanger, colDangerSoft)
-			} else if pushN+pullN == 0 && len(a.vaultDiffs) > 0 {
-				statusPill(c, "多机已同步", svgCheck, colAccent, colAccentSoft)
-			}
-		})
-
-		ui.Divider(c)
-
-		// Multi-Machine Sync Strategy Selector
-		ui.Text(c, "多机冲突与更新策略").FontSize(12).Bold().TextColor(colText3)
-		ui.Row(c).FillWidth().Gap(10).Children(func() {
-			strategies := []struct{ id, title, desc string }{
-				{"safe", "智能安全模式（推荐）", "单端修改自动推/拉；双端并发修改暂停覆盖并弹窗对比备份。"},
-				{"lww", "最新修改优先（LWW）", "按修改时间自动以较新机器为准，旧版本自动归档至备份区。"},
-				{"manual", "手动确认模式", "仅检测各机器差异队列，每次推拉由你手动触发执行。"},
-			}
-			for _, st := range strategies {
-				active := v.Strategy == st.id
-				card := ui.ButtonBase(c.Key("strat-"+st.id)).Label(st.title).Disabled(a.busy).Grow(1).Padding(12, 14).Radius(10).Justify(ui.Start).Cursor(ui.CursorPointer)
-				if active {
-					card.Background(colAccentSoft).Border(1, colAccentBorder)
-				} else {
-					card.Background(colBgSubtle).Border(1, colLine)
-					if card.Hovered() {
-						card.Background(colBgHover).BorderColor(colLineStrong)
-					}
-				}
-				card.Children(func() {
-					ui.Column(c).Grow(1).Gap(4).Children(func() {
-						titleCol := colText1
-						if active {
-							titleCol = colAccent
-						}
-						ui.Text(c, st.title).FontSize(13).Bold().TextColor(titleCol)
-						ui.Text(c, st.desc).FontSize(11.5).TextColor(colText2)
-					})
-				})
-				if card.Clicked() && !active {
-					id := st.id
-					a.work("保存同步策略", func() (any, error) { return nil, a.manager.SetVaultStrategy(id) }, nil)
-				}
-			}
-		})
+	// Compact Repo Summary Strip + Tabs
+	ui.Row(c).FillWidth().Padding(11, 16).Radius(12).Background(colBgSurface).Border(1, colLine).Gap(10).AlignItems(ui.Center).Children(func() {
+		ui.Icon(c, svgCloud).Size(16, 16).TextColor(colAccent)
+		ui.Text(c, v.Host+"/"+v.Owner+"/"+v.Repo).FontSize(13.5).Bold().TextColor(colText1).SingleLine()
+		statusPill(c, v.Branch, nil, colText2, colBgSubtle)
+		last := v.LastSyncAt
+		if last == "" {
+			last = "尚未同步"
+		}
+		ui.Text(c, "上次同步："+last).Grow(1).MinWidth(0).FontSize(11.5).TextColor(colText3).SingleLine()
+		if conflictN > 0 {
+			statusPill(c, fmt.Sprintf("%d 项冲突", conflictN), svgAlert, colDanger, colDangerSoft)
+		} else if pushN+pullN > 0 {
+			statusPill(c, fmt.Sprintf("%d 项待同步", pushN+pullN), svgRefresh, colWarn, colWarnSoft)
+		} else if len(a.vaultDiffs) > 0 {
+			statusPill(c, "已同步", svgCheck, colAccent, colAccentSoft)
+		}
 	})
 
-	// Skill Sync Queue
-	ui.Column(c).FillWidth().Gap(10).Children(func() {
-		ui.Row(c).Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "技能同步队列").FontSize(13).Bold().TextColor(colText3)
-			if len(a.vaultDiffs) == 0 {
-				ui.Text(c, "点击右上角「检查同步状态」拉取远端差异").FontSize(12).TextColor(colText3)
-			}
-		})
+	queueBadge := ""
+	if len(a.vaultDiffs) > 0 {
+		queueBadge = fmt.Sprintf("%d", len(a.vaultDiffs))
+	}
+	segmentedTabs(c, "vault-tabs", &a.vaultTab, []tabOption{
+		{id: "queue", label: "同步队列", badge: queueBadge, warn: pushN+pullN+conflictN > 0},
+		{id: "config", label: "仓库与策略"},
+	})
+
+	ui.Column(c.Key("vault-panel-" + a.vaultTab)).FillWidth().Gap(12).Transition(ui.ElementTransition{
+		Duration: 150 * time.Millisecond,
+		Ease:     ui.EaseOut,
+		Enter:    &ui.Motion{Opacity: 0, Y: 5},
+	}).Children(func() {
+		if a.vaultTab == "config" {
+			ui.Column(c).FillWidth().Padding(18, 20).Gap(14).Radius(14).Background(colBgSurface).Border(1, colLine).InsetShadow(0, 1, 0, 0, colInsetHighlight).Children(func() {
+				ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
+					ui.Row(c).Size(40, 40).Radius(10).Background(colAccentSoft).Border(1, colAccentBorder).Center().Shrink(0).Children(func() {
+						ui.Icon(c, svgCloud).Size(20, 20).TextColor(colAccent)
+					})
+					ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
+						ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+							ui.Text(c, v.Host+"/"+v.Owner+"/"+v.Repo).FontSize(15).Bold().TextColor(colText1).SingleLine()
+							statusPill(c, strings.ToUpper(v.Provider), nil, colAccent, colAccentSoft)
+							authLabel := "SSH 认证"
+							if v.AuthMethod == "token" {
+								authLabel = "Token 钥匙串认证"
+							} else if v.AuthMethod == "https-credential" {
+								authLabel = "本机 Git HTTPS 凭据"
+							}
+							statusPill(c, authLabel, svgKey, colText2, colBgSubtle)
+						})
+						ui.Text(c, fmt.Sprintf("分支 %s  ·  本机设备：%s", v.Branch, v.MachineName)).FontSize(12).TextColor(colText3).SingleLine()
+					})
+					if subtleButton(c, "vault-reconfigure", "重新配置仓库", svgKey, a.busy).Clicked() {
+						a.openVaultWizard()
+					}
+				})
+
+				ui.Divider(c)
+
+				ui.Text(c, "多机冲突与更新策略").FontSize(12.5).Bold().TextColor(colText3)
+				ui.Row(c).FillWidth().Gap(10).Children(func() {
+					strategies := []struct{ id, title, desc string }{
+						{"lww", "最新修改优先（推荐）", "按文件真实修改时间自动双向同步：最新上传、最旧备份后下载最新，并自动挂载至已启用 Agent。"},
+						{"safe", "冲突暂停确认模式", "单端修改自动推/拉；双端并发修改暂停覆盖并弹窗对比，旧版本自动备份。"},
+						{"manual", "仅手动同步模式", "后台定时仅检测差异，每次推拉均由你手动点击执行。"},
+					}
+					for _, st := range strategies {
+						active := v.Strategy == st.id
+						card := ui.ButtonBase(c.Key("strat-"+st.id)).Label(st.title).Disabled(a.busy).Grow(1).Padding(12, 14).Radius(10).Justify(ui.Start).Cursor(ui.CursorPointer)
+						if active {
+							card.Background(colAccentSoft).Border(1, colAccentBorder)
+						} else {
+							card.Background(colBgSubtle).Border(1, colLine)
+							if card.Hovered() {
+								card.Background(colBgHover).BorderColor(colLineStrong)
+							}
+						}
+						card.Children(func() {
+							ui.Column(c).Grow(1).Gap(4).Children(func() {
+								titleCol := colText1
+								if active {
+									titleCol = colAccent
+								}
+								ui.Text(c, st.title).FontSize(13).Bold().TextColor(titleCol)
+								ui.Text(c, st.desc).FontSize(11.5).TextColor(colText2)
+							})
+						})
+						if card.Clicked() && !active {
+							id := st.id
+							a.work("保存同步策略", func() (any, error) { return nil, a.manager.SetVaultStrategy(id) }, nil)
+						}
+					}
+				})
+			})
+			return
+		}
+
+		// Queue tab
 		if len(a.vaultDiffs) == 0 {
-			ui.Column(c).FillWidth().Padding(34, 24).Radius(14).Background(colBgSurface).Border(1, colLine).Center().Gap(10).Children(func() {
-				ui.Text(c, "尚未获取远端对比队列").FontSize(14).Bold().TextColor(colText1)
+			ui.Column(c).FillWidth().Padding(40, 24).Radius(14).Background(colBgSurface).Border(1, colLine).Center().Gap(10).Children(func() {
+				ui.Text(c, "尚未获取远端对比队列").FontSize(14.5).Bold().TextColor(colText1)
+				ui.Text(c, "点击下方按钮拉取远端差异，或直接点右上角「立即同步」。").FontSize(12.5).TextColor(colText3)
 				if subtleButton(c, "vault-check-empty", "立即检查同步状态", svgRefresh, a.busy).Clicked() {
 					a.refreshVaultStatus()
 				}
@@ -681,15 +715,17 @@ func (a *app) vaultView(c *ui.Context) {
 							if warnButton(c, "pull-"+diff.Name, "拉取更新", svgDown, a.busy).Clicked() {
 								a.syncVault([]string{diff.Name})
 							}
-						case "local-only":
-							if subtleButton(c, "enroll-"+diff.Name, "加入托管", svgCloud, a.busy).Clicked() {
-								name := diff.Name
-								a.work("加入托管仓库", func() (any, error) { return a.manager.EnrollSkillsToVault(a.ctx, []string{name}) }, func(any) {
-									a.refreshVaultStatus()
-								})
+						case "delete-local":
+							if dangerButton(c, "apply-del-"+diff.Name, "清理本机", svgAlert, a.busy).Clicked() {
+								a.syncVault([]string{diff.Name})
 							}
 						default:
 							ui.Text(c, "最新").FontSize(12).TextColor(colText3)
+						}
+						if diff.Status != "delete-local" && diff.LocalHash != "" {
+							if dangerGhostButton(c, "vault-del-"+diff.Name, "删除", a.busy).Clicked() {
+								a.openDeleteSkill(diff.Name)
+							}
 						}
 					})
 				})

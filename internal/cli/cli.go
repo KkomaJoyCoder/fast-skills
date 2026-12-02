@@ -16,7 +16,7 @@ import (
 	"fastskills/internal/core"
 )
 
-const Help = `Fast Skills 0.2.0 · 一份技能，连接所有 Agent
+const Help = `Fast Skills 0.3.0 · 一份技能，连接所有 Agent
 
   fast-skills list
   fast-skills source list
@@ -26,6 +26,7 @@ const Help = `Fast Skills 0.2.0 · 一份技能，连接所有 Agent
   fast-skills source set <来源ID> [--auto-update | --no-auto-update] [--pin | --unpin]
   fast-skills source remove <来源ID>
   fast-skills agent list
+  fast-skills agent scan
   fast-skills agent add --name 名称 --path 目录
   fast-skills agent set <AgentID> --name 名称 --path 目录
   fast-skills agent remove <AgentID>
@@ -35,6 +36,8 @@ const Help = `Fast Skills 0.2.0 · 一份技能，连接所有 Agent
   fast-skills uninstall <安装记录ID...>
   fast-skills check [来源ID]
   fast-skills update [来源ID]
+  fast-skills sync
+  fast-skills host [目录...]
   fast-skills watch [--interval 分钟]
   fast-skills backup list
   fast-skills backup restore <备份ID>
@@ -245,6 +248,9 @@ func execute(ctx context.Context, m *core.Manager, o options, args []string, out
 			state, err := m.Snapshot()
 			return state.Agents, err
 		}
+		if sub == "scan" {
+			return m.ScanLocalAgents()
+		}
 		if sub == "add" {
 			return m.SaveAgent(core.Agent{Name: o.name, Path: o.path})
 		}
@@ -279,6 +285,19 @@ func execute(ctx context.Context, m *core.Manager, o options, args []string, out
 			ids = rest
 		}
 		return m.Sync(ctx, core.SyncOptions{SourceIDs: ids, Apply: command == "update"})
+	case "sync":
+		state, err := m.Snapshot()
+		if err != nil {
+			return nil, err
+		}
+		if state.Vault != nil {
+			return m.VaultSync(ctx, nil)
+		}
+		mounted, err := m.ReconcileAutoMounts()
+		return map[string]int{"mounted": mounted}, err
+	case "host":
+		adopted, mounted, sum, err := m.QuickHostManagedSkills(ctx, rest)
+		return map[string]any{"adopted": adopted, "mounted": mounted, "sync": sum}, err
 	case "backup":
 		sub, err := required(rest, 0, "备份命令")
 		if err != nil {
@@ -312,7 +331,7 @@ func execute(ctx context.Context, m *core.Manager, o options, args []string, out
 			}
 		}
 		if !o.json {
-			fmt.Fprintln(out, "正在定时检查 Git 来源。仅自动更新已启用且未锁定的技能，按 Ctrl+C 停止。")
+			fmt.Fprintln(out, "正在定时同步托管仓库与 Agent 自动挂载。按 Ctrl+C 停止。")
 		}
 		m.Watch(ctx, func(results []core.SyncResult, err error) {
 			if err != nil {

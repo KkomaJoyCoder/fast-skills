@@ -102,34 +102,71 @@ func (a *app) view(c *ui.Context) {
 
 func (a *app) iconRail(c *ui.Context) {
 	updates := a.updatableCount()
-	ui.Column(c).Width(62).FillHeight().Shrink(0).Padding(16, 0).Gap(8).Background(colBgSidebar).BorderWidth(0, 1, 0, 0).BorderColor(colLine).AlignItems(ui.Center).Children(func() {
-		// Signature Cute Spellbook Brand Mark
-		if appBadgeBitmap != nil {
-			ui.Image(c, appBadgeBitmap).Size(36, 36).Radius(10).Clip().Border(1, colAccentBorder).Shadow(0, 0, 16, 0, ui.RGBA(171, 238, 104, 0.24))
-		} else {
-			ui.Row(c).Size(32, 32).Radius(9).Gradient(ui.Hex("#c6f78e"), ui.Hex("#8cd943"), 135).Center().Shadow(0, 0, 18, 0, ui.RGBA(171, 238, 104, 0.25)).Children(func() {
-				ui.Icon(c, svgLink).Size(16, 16).TextColor(colAccentFg)
-			})
-		}
-		ui.Box(c).Height(10)
+	pushN, pullN, conflictN := a.vaultPendingCounts()
+	expanded := a.sidebarExpanded
+	sidebarWidth := float32(64)
+	if expanded {
+		sidebarWidth = 204
+	}
+	rail := ui.Column(c.Key("sidebar")).Width(sidebarWidth).FillHeight().Shrink(0).Padding(16, 12).Gap(6).Background(colBgSidebar).BorderWidth(0, 1, 0, 0).BorderColor(colLine).Clip().Transition(ui.ElementTransition{
+		Duration: 200 * time.Millisecond,
+		Ease:     ui.EaseOut,
+		Width:    true,
+	})
+	rail.Children(func() {
+		// Brand header row (icon stays anchored at the same X coordinate during expand/collapse)
+		ui.Row(c.Key("sidebar-brand")).FillWidth().Height(40).Padding(0, 4).Gap(10).AlignItems(ui.Center).Children(func() {
+			if appBadgeBitmap != nil {
+				ui.Image(c, appBadgeBitmap).Size(32, 32).Radius(9).Clip().Border(1, colAccentBorder).Shadow(0, 0, 14, 0, ui.RGBA(171, 238, 104, 0.22))
+			} else {
+				ui.Row(c).Size(32, 32).Radius(9).Gradient(ui.Hex("#c6f78e"), ui.Hex("#8cd943"), 135).Center().Shadow(0, 0, 16, 0, ui.RGBA(171, 238, 104, 0.24)).Children(func() {
+					ui.Icon(c, svgLink).Size(15, 15).TextColor(colAccentFg)
+				})
+			}
+			if expanded {
+				ui.Column(c.Key("sidebar-brand-text")).Grow(1).MinWidth(0).Gap(1).Children(func() {
+					ui.Text(c, "Fast Skills").FontSize(13.5).Bold().TextColor(colText1).SingleLine()
+					ui.Text(c, "技能托管中心").FontSize(10.5).TextColor(colText3).SingleLine()
+				})
+			}
+		})
+
+		ui.Box(c).Height(8)
 
 		type navItem struct {
 			id, label string
 			svg       *ui.SVG
+			badge     string
 			dot       bool
 		}
-		pushN, pullN, conflictN := a.vaultPendingCounts()
+		vaultBadge := ""
+		if n := pushN + pullN + conflictN; n > 0 {
+			vaultBadge = fmt.Sprintf("%d", n)
+		}
+		sourcesBadge := ""
+		if updates > 0 {
+			sourcesBadge = fmt.Sprintf("%d", updates)
+		}
+		backupBadge := ""
+		if len(a.state.Backups) > 0 {
+			backupBadge = fmt.Sprintf("%d", len(a.state.Backups))
+		}
+		skillsBadge := fmt.Sprintf("%d", len(a.state.Skills))
+		hasUnmanaged := len(a.state.UnmanagedSkills) > 0
+		if hasUnmanaged {
+			skillsBadge = fmt.Sprintf("+%d", len(a.state.UnmanagedSkills))
+		}
 		items := []navItem{
-			{id: "skills", label: "技能库", svg: svgGrid},
-			{id: "vault", label: "托管同步", svg: svgCloud, dot: pushN+pullN+conflictN > 0},
-			{id: "sources", label: "来源跟踪", svg: svgBranch, dot: updates > 0},
+			{id: "skills", label: "技能库", svg: svgGrid, badge: skillsBadge, dot: hasUnmanaged},
+			{id: "vault", label: "托管同步", svg: svgCloud, badge: vaultBadge, dot: pushN+pullN+conflictN > 0},
+			{id: "sources", label: "来源跟踪", svg: svgBranch, badge: sourcesBadge, dot: updates > 0},
 			{id: "agents", label: "Agents", svg: svgCPU},
-			{id: "history", label: "操作记录", svg: svgClock, dot: len(a.state.Backups) > 0},
-			{id: "settings", label: "设置", svg: svgSliders},
+			{id: "history", label: "日志与记录", svg: svgClock, badge: backupBadge, dot: len(a.state.Backups) > 0},
+			{id: "settings", label: "设置", svg: svgSliders, dot: a.appUpdate != nil},
 		}
 		for _, item := range items {
 			active := a.page == item.id
-			btn := ui.ButtonBase(c.Key(item.id)).Label(item.label).Tooltip(item.label).Size(40, 40).Radius(10).Center().Cursor(ui.CursorPointer)
+			btn := ui.ButtonBase(c.Key(item.id)).Label(item.label).Tooltip(item.label).FillWidth().Height(38).Padding(0, 11).Radius(10).Gap(10).Justify(ui.Start).AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(ui.ElementTransition{Duration: 150 * time.Millisecond, Colors: true})
 			if active {
 				btn.Background(colBgActive).InsetShadow(0, 1, 0, 0, colInsetHighlight)
 			} else if btn.Hovered() {
@@ -142,8 +179,27 @@ func (a *app) iconRail(c *ui.Context) {
 				} else if btn.Hovered() {
 					tint = colText1
 				}
-				ui.Icon(c, item.svg).Size(18, 18).TextColor(tint)
-				if item.dot {
+				ui.Icon(c, item.svg).Size(17, 17).TextColor(tint)
+				if expanded {
+					txtCol := colText2
+					if active {
+						txtCol = colText1
+					} else if btn.Hovered() {
+						txtCol = colText1
+					}
+					ui.Text(c, item.label).Grow(1).MinWidth(0).FontSize(13).FontWeight(500).TextColor(txtCol).SingleLine()
+					if item.badge != "" && item.badge != "0" {
+						bBg, bFg := colBgSubtle, colText3
+						if item.dot {
+							bBg, bFg = colWarnSoft, colWarn
+						} else if active {
+							bBg, bFg = colAccentSoft, colAccent
+						}
+						ui.Row(c).Padding(1, 6).Radius(99).Background(bBg).Center().Shrink(0).Children(func() {
+							ui.Text(c, item.badge).FontSize(10.5).Bold().TextColor(bFg).SingleLine()
+						})
+					}
+				} else if item.dot {
 					ui.Box(c).Absolute().Top(7).Right(7).Size(6, 6).Radius(3).Background(colWarn)
 				}
 			})
@@ -153,6 +209,34 @@ func (a *app) iconRail(c *ui.Context) {
 					a.refreshLogs()
 				}
 			}
+		}
+
+		ui.Spacer(c)
+		ui.Divider(c)
+
+		// Collapse / Expand Sidebar Toggle Button
+		toggleLabel := "展开菜单"
+		toggleIcon := svgPanelOpen
+		if expanded {
+			toggleLabel = "收起菜单"
+			toggleIcon = svgPanelClose
+		}
+		toggleBtn := ui.ButtonBase(c.Key("sidebar-toggle")).Label(toggleLabel).Tooltip(toggleLabel).FillWidth().Height(36).Padding(0, 11).Radius(9).Gap(10).Justify(ui.Start).AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(ui.ElementTransition{Duration: 150 * time.Millisecond, Colors: true})
+		if toggleBtn.Hovered() {
+			toggleBtn.Background(colBgHover)
+		}
+		toggleBtn.Children(func() {
+			col := colText3
+			if toggleBtn.Hovered() {
+				col = colText1
+			}
+			ui.Icon(c, toggleIcon).Size(16, 16).TextColor(col)
+			if expanded {
+				ui.Text(c, toggleLabel).FontSize(12.5).FontWeight(500).TextColor(col).SingleLine()
+			}
+		})
+		if toggleBtn.Clicked() {
+			a.sidebarExpanded = !a.sidebarExpanded
 		}
 	})
 }
@@ -218,6 +302,12 @@ func (a *app) topBar(c *ui.Context) {
 		ui.Spacer(c)
 
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+			if a.appUpdate != nil {
+				if warnButton(c, "topbar-app-update", "新版本 v"+a.appUpdate.Version, svgUp, a.busy).Clicked() {
+					a.page = "settings"
+					a.settingsTab = "about"
+				}
+			}
 			if ghostButton(c, "discover", "查找已有", svgRadar, a.busy || !a.loaded).Clicked() {
 				a.openDiscover()
 			}
@@ -260,8 +350,12 @@ func (a *app) skillsView(c *ui.Context) {
 				}
 			}
 		})
-		if subtleButton(c, "refresh", "检查更新", svgRefresh, a.busy || !a.loaded).Clicked() {
-			a.sync(nil, false)
+		syncText := "立即同步"
+		if a.state.Vault == nil {
+			syncText = "同步挂载"
+		}
+		if subtleButton(c, "refresh", syncText, svgRefresh, a.busy || !a.loaded).Clicked() {
+			a.syncUnified()
 		}
 	})
 
@@ -290,10 +384,58 @@ func (a *app) skillsView(c *ui.Context) {
 		skills = append(skills, skill)
 	}
 
+	// Highlight skills dropped directly into ~/.fast-skills/skills by Code Agents for 1-click hosting
+	if len(a.state.UnmanagedSkills) > 0 {
+		ui.Column(c.Key("unmanaged-skills-banner")).FillWidth().Padding(16, 18).Gap(10).Radius(14).Background(colBgSurface).Border(1, colAccentBorder).InsetShadow(0, 1, 0, 0, colInsetHighlight).Children(func() {
+			ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
+				ui.Row(c).Size(32, 32).Radius(9).Background(colAccentSoft).Border(1, colAccentBorder).Center().Shrink(0).Children(func() {
+					ui.Icon(c, svgSpark).Size(16, 16).TextColor(colAccent)
+				})
+				ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+					ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+						ui.Text(c, fmt.Sprintf("发现放入托管目录的新技能 (%d)", len(a.state.UnmanagedSkills))).FontSize(14).Bold().TextColor(colText1)
+						statusPill(c, "未纳管", svgRadar, colBlue, colBlueSoft)
+					})
+					ui.Text(c, "检测到 Code Agent 直接放入 ~/.fast-skills/skills 的技能，点击即可一键纳管、自动挂载至所有已启用 Agent 并同步仓库。").FontSize(12).TextColor(colText2)
+				})
+				if len(a.state.UnmanagedSkills) > 1 {
+					if limeButton(c, "quick-host-all", "全部快速托管", svgCheck, a.busy).Clicked() {
+						a.quickHostSkills(nil)
+					}
+				}
+			})
+
+			ui.Column(c).FillWidth().Radius(10).Background(colBgSubtle).Border(1, colLine).Clip().Children(func() {
+				for idx, sk := range a.state.UnmanagedSkills {
+					skill := sk
+					row := ui.Row(c.Key("unmanaged-"+skill.Name)).FillWidth().Padding(10, 14).Gap(12).AlignItems(ui.Center)
+					if idx < len(a.state.UnmanagedSkills)-1 {
+						row.BorderWidth(0, 0, 1, 0).BorderColor(colLine)
+					}
+					row.Children(func() {
+						skillIconBox(c, skill.Name, 30)
+						ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+							ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+								ui.Text(c, skill.Name).FontSize(13.5).Bold().TextColor(colText1).SingleLine()
+								ui.Text(c, skill.Path).FontSize(11).TextColor(colText3).SingleLine()
+							})
+							if skill.Description != "" {
+								ui.Text(c, skill.Description).FontSize(12).TextColor(colText2).SingleLine()
+							}
+						})
+						if limeButton(c, "quick-host-"+skill.Name, "快速托管", svgPlus, a.busy).Clicked() {
+							a.quickHostSkills([]string{skill.Path})
+						}
+					})
+				}
+			})
+		})
+	}
+
 	if len(skills) == 0 {
-		if len(a.state.Skills) == 0 {
+		if len(a.state.Skills) == 0 && len(a.state.UnmanagedSkills) == 0 {
 			a.empty(c, "技能从这里连接", "从本地目录或 Git 仓库中选择单个技能。Agent 目录中已有的其他技能不会自动加入管理。")
-		} else {
+		} else if len(a.state.Skills) > 0 {
 			a.empty(c, "没有匹配的技能", "调整搜索词或筛选条件后重试。")
 		}
 		return
@@ -349,8 +491,10 @@ func (a *app) skillsView(c *ui.Context) {
 							rowAgents = append(rowAgents, ag)
 						}
 					}
-					if len(rowAgents) > 5 {
-						rowAgents = rowAgents[:5]
+					extraAgents := 0
+					if len(rowAgents) > 4 {
+						extraAgents = len(rowAgents) - 4
+						rowAgents = rowAgents[:4]
 					}
 					for _, ag := range rowAgents {
 						ins := a.installFor(skill.ID, ag.ID)
@@ -388,6 +532,9 @@ func (a *app) skillsView(c *ui.Context) {
 								a.openInstallWithAgent(skill.ID, ag.ID)
 							}
 						}
+					}
+					if extraAgents > 0 {
+						statusPill(c, fmt.Sprintf("+%d", extraAgents), nil, colText3, colBgSubtle)
 					}
 					if subtleButton(c, "install-"+skill.Name, "安装", nil, a.busy).Clicked() {
 						a.openInstall([]string{skill.ID})
@@ -501,32 +648,129 @@ func (a *app) sourcesView(c *ui.Context) {
 }
 
 func (a *app) agentsView(c *ui.Context) {
-	a.heading(c, "Agents", "为每个 Agent 设置安装目录；目录中未由 Fast Skills 管理的技能继续由你自由管理。", func() {
+	if a.agentsTab == "" {
+		a.agentsTab = "detected"
+	}
+	if a.expandedAgents == nil {
+		a.expandedAgents = map[string]bool{}
+	}
+	detectedList := []core.Agent{}
+	for _, ag := range a.state.Agents {
+		if ag.Detected || ag.AutoMountEnabled() || ag.InstallCount > 0 {
+			detectedList = append(detectedList, ag)
+		}
+	}
+
+	a.heading(c, "Agents", "自动扫描本机已安装的 Code Agent（新发现默认关闭自动挂载，勾选后即刻同步挂载）；点击「已挂载」展开明细。", func() {
+		if subtleButton(c, "scan-agents", "扫描本机 Agent", svgRadar, a.busy || !a.loaded).Clicked() {
+			a.work("扫描本机 Agent", func() (any, error) {
+				return a.manager.ScanLocalAgents()
+			}, func(value any) {
+				detected := value.([]core.Agent)
+				a.message = fmt.Sprintf("扫描完成：本机共检测到 %d 个 Agent，可按需勾选「自动挂载」。", len(detected))
+			})
+		}
+		if subtleButton(c, "reconcile-agents", "立即补齐挂载", svgRefresh, a.busy || !a.loaded).Clicked() {
+			a.work("补齐 Agent 自动挂载", func() (any, error) {
+				return a.manager.ReconcileAutoMounts()
+			}, func(value any) {
+				n := value.(int)
+				if n > 0 {
+					a.message = fmt.Sprintf("已自动挂载/修复 %d 个 Agent 软链接。", n)
+				} else {
+					a.message = "所有已启用 Agent 均已挂载全部托管技能。"
+				}
+			})
+		}
 		if limeButton(c, "add-agent", "添加 Agent", svgPlus, a.busy).Clicked() {
 			a.agent = core.Agent{}
 			a.dialog = "agent"
 			a.modal = true
 		}
 	})
-	ui.Column(c).FillWidth().Gap(12).Children(func() {
-		for _, agent := range a.state.Agents {
-			ui.Column(c.Key(agent.ID)).FillWidth().Padding(18, 20).Gap(12).Radius(14).Background(colBgSurface).Border(1, colLine).InsetShadow(0, 1, 0, 0, colInsetHighlight).Children(func() {
+
+	ui.Row(c).FillWidth().Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
+		segmentedTabs(c, "agents-tabs", &a.agentsTab, []tabOption{
+			{id: "detected", label: "本机已检测到", badge: fmt.Sprintf("%d", len(detectedList))},
+			{id: "all", label: "全部 Agents", badge: fmt.Sprintf("%d", len(a.state.Agents))},
+		})
+		ui.Text(c, "点击卡片右侧挂载数展开明细，保持列表简洁").FontSize(12).TextColor(colText3).SingleLine()
+	})
+
+	shown := a.state.Agents
+	if a.agentsTab == "detected" {
+		shown = detectedList
+	}
+	if len(shown) == 0 {
+		a.empty(c, "未检测到已安装的 Agent", "可切换至「全部 Agents」查看内置列表，或点击右上角手动添加目录。")
+		return
+	}
+
+	ui.Column(c.Key("agents-list-" + a.agentsTab)).FillWidth().Gap(10).Transition(ui.ElementTransition{
+		Duration: 150 * time.Millisecond,
+		Ease:     ui.EaseOut,
+		Enter:    &ui.Motion{Opacity: 0, Y: 5},
+	}).Children(func() {
+		for _, agent := range shown {
+			autoMount := agent.AutoMountEnabled()
+			isExpanded := a.expandedAgents[agent.ID]
+			ui.Column(c.Key(agent.ID)).FillWidth().Padding(15, 18).Gap(10).Radius(14).Background(colBgSurface).Border(1, colLine).InsetShadow(0, 1, 0, 0, colInsetHighlight).Children(func() {
 				ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
-					ui.Row(c).Size(38, 38).Radius(10).Background(colBgElevated).Border(1, colLineStrong).Center().Shrink(0).Children(func() {
+					ui.Row(c).Size(36, 36).Radius(10).Background(colBgElevated).Border(1, colLineStrong).Center().Shrink(0).Children(func() {
 						ui.Text(c, agentMonogram(agent.Name, agent.ID)).FontSize(12).Bold().TextColor(colAccent)
 					})
 					ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
 						ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-							ui.Text(c, agent.Name).FontSize(15.5).Bold().TextColor(colText1)
+							ui.Text(c, agent.Name).FontSize(15).Bold().TextColor(colText1)
 							if agent.Detected {
-								statusPill(c, "本机已检测到", svgCheck, colAccent, colAccentSoft)
+								statusPill(c, "已检测到", svgCheck, colAccent, colAccentSoft)
 							} else {
-								statusPill(c, "本机未检测到", nil, colText3, colBgSubtle)
+								statusPill(c, "未检测到", nil, colText3, colBgSubtle)
 							}
-							statusPill(c, countLabel(agent.InstallCount, "个受管安装"), nil, colText2, colBgSubtle)
+							if autoMount {
+								statusPill(c, "自动挂载", svgLink, colAccent, colAccentSoft)
+							} else {
+								statusPill(c, "未自动挂载", nil, colText3, colBgSubtle)
+							}
 						})
 						ui.Text(c, agent.Path).FontSize(12).TextColor(colText3).SingleLine()
 					})
+
+					if ui.Checkbox(c.Key("automount-"+agent.ID), &autoMount, "自动挂载").Disabled(a.busy).Changed() {
+						id, name, enabled := agent.ID, agent.Name, autoMount
+						a.work("更新 Agent 自动挂载", func() (any, error) {
+							_, mounted, err := a.manager.SetAgentAutoMount(id, enabled)
+							return mounted, err
+						}, func(value any) {
+							mounted := value.(int)
+							if enabled {
+								if mounted > 0 {
+									a.message = fmt.Sprintf("已为「%s」开启自动挂载，并补齐 %d 个技能软链接。", name, mounted)
+								} else {
+									a.message = fmt.Sprintf("已为「%s」开启自动挂载。", name)
+								}
+							} else {
+								a.message = fmt.Sprintf("已关闭「%s」的自动挂载（已有链接保持不变）。", name)
+							}
+						})
+					}
+
+					chev := svgChevronRight
+					if isExpanded {
+						chev = svgChevronDown
+					}
+					expBtn := ui.ButtonBase(c.Key("expand-agent-"+agent.ID)).Label(fmt.Sprintf("已挂载 %d 项", agent.InstallCount)).Height(28).Padding(0, 10).Radius(7).Gap(5).AlignItems(ui.Center).Background(colBgSubtle).Border(1, colLine).Cursor(ui.CursorPointer)
+					if expBtn.Hovered() {
+						expBtn.Background(colBgHover).BorderColor(colLineStrong)
+					}
+					expBtn.Children(func() {
+						ui.Text(c, fmt.Sprintf("已挂载 %d", agent.InstallCount)).FontSize(12).FontWeight(500).TextColor(colText2).SingleLine()
+						ui.Icon(c, chev).Size(12, 12).TextColor(colText3)
+					})
+					if expBtn.Clicked() {
+						a.expandedAgents[agent.ID] = !isExpanded
+					}
+
 					if subtleButton(c, "edit-agent-"+agent.ID, "编辑", nil, a.busy).Clicked() {
 						a.agent = agent
 						a.dialog = "agent"
@@ -540,31 +784,40 @@ func (a *app) agentsView(c *ui.Context) {
 					}
 				})
 
-				hasInstalls := false
-				for _, install := range a.state.Installs {
-					if install.AgentID != agent.ID {
-						continue
-					}
-					hasInstalls = true
-					ui.Row(c.Key(install.ID)).FillWidth().Padding(9, 12).Radius(9).Background(colBgSubtle).Border(1, colLine).Gap(10).AlignItems(ui.Center).Children(func() {
-						dot := colAccent
-						if install.Status == "broken" || install.Status == "conflict" {
-							dot = colDanger
-						}
-						statusDot(c, dot, 6)
-						ui.Text(c, install.Name).FontSize(13.5).Bold().TextColor(colText1)
-						ui.Text(c, status(install.Status)).FontSize(12).TextColor(colText2)
-						ui.Spacer(c)
-						if dangerGhostButton(c, "uninstall-"+agent.ID+"-"+install.Name, "卸载", a.busy).Clicked() {
-							id := install.ID
-							a.ask("卸载技能", "移除这一项的受管软链接和安装记录，保留托管目录（~/.fast-skills/skills）中的技能源文件。", func() {
-								a.work("卸载技能", func() (any, error) { return nil, a.manager.Uninstall([]string{id}) }, func(any) { a.modal = false })
+				if isExpanded {
+					ui.Divider(c)
+					hasInstalls := false
+					ui.Column(c.Key("agent-installs-" + agent.ID)).FillWidth().Gap(6).Transition(ui.ElementTransition{
+						Duration: 150 * time.Millisecond,
+						Ease:     ui.EaseOut,
+						Enter:    &ui.Motion{Opacity: 0, Y: -4},
+					}).Children(func() {
+						for _, install := range a.state.Installs {
+							if install.AgentID != agent.ID {
+								continue
+							}
+							hasInstalls = true
+							ui.Row(c.Key(install.ID)).FillWidth().Padding(8, 12).Radius(9).Background(colBgSubtle).Border(1, colLine).Gap(10).AlignItems(ui.Center).Children(func() {
+								dot := colAccent
+								if install.Status == "broken" || install.Status == "conflict" {
+									dot = colDanger
+								}
+								statusDot(c, dot, 6)
+								ui.Text(c, install.Name).FontSize(13).Bold().TextColor(colText1)
+								ui.Text(c, status(install.Status)).FontSize(12).TextColor(colText2)
+								ui.Spacer(c)
+								if dangerGhostButton(c, "uninstall-"+agent.ID+"-"+install.Name, "卸载", a.busy).Clicked() {
+									id := install.ID
+									a.ask("卸载技能", "移除这一项的受管软链接和安装记录，保留托管目录（~/.fast-skills/skills）中的技能源文件。", func() {
+										a.work("卸载技能", func() (any, error) { return nil, a.manager.Uninstall([]string{id}) }, func(any) { a.modal = false })
+									})
+								}
 							})
 						}
+						if !hasInstalls {
+							ui.Text(c, "尚未挂载受管技能。开启「自动挂载」后将自动同步全部托管技能。").FontSize(12).TextColor(colText3)
+						}
 					})
-				}
-				if !hasInstalls {
-					ui.Text(c, "尚未安装受管技能。").FontSize(12).TextColor(colText3)
 				}
 			})
 		}
@@ -572,105 +825,136 @@ func (a *app) agentsView(c *ui.Context) {
 }
 
 func (a *app) historyView(c *ui.Context) {
+	if a.historyTab == "" {
+		a.historyTab = "logs"
+	}
 	if a.logPath == "" && a.manager != nil {
 		a.refreshLogs()
 	}
-	a.heading(c, "操作记录与运行日志", "查看来源与安装变更、还原原副本，或排查网络同步与软链接运行日志。", nil)
-	if len(a.state.Backups) > 0 {
-		ui.Column(c).FillWidth().Gap(10).Children(func() {
-			ui.Text(c, fmt.Sprintf("可恢复的副本 (%d)", len(a.state.Backups))).FontSize(13).Bold().TextColor(colWarn)
-			for _, backup := range a.state.Backups {
-				ui.Row(c.Key(backup.ID)).FillWidth().Padding(14, 18).Gap(12).Radius(12).Background(colBgSurface).Border(1, colWarnBorder).AlignItems(ui.Center).Children(func() {
-					ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
-						ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-							ui.Text(c, backup.Name).FontSize(14).Bold().TextColor(colText1)
-							statusPill(c, backup.AgentID, nil, colWarn, colWarnSoft)
-						})
-						ui.Text(c, backup.OriginalPath).FontSize(12).TextColor(colText3).SingleLine()
-					})
-					if subtleButton(c, "restore-"+backup.Name, "恢复副本", nil, a.busy).Clicked() {
-						id := backup.ID
-						a.ask("恢复原副本", "恢复「"+backup.Name+"」接管前的文件，并移除对应安装记录。若目标已被外部修改则停止恢复。", func() {
-							a.work("恢复副本", func() (any, error) { return nil, a.manager.RestoreBackup(id) }, func(any) { a.modal = false })
-						})
-					}
-				})
-			}
-		})
-	}
+	a.heading(c, "日志与操作记录", "按标签切换查看实时运行日志、最近操作流水与可恢复的旧版备份。", nil)
 
-	// Persistent runtime & operation diagnostic logs
-	ui.Column(c).FillWidth().Padding(18, 20).Gap(10).Radius(14).Background(colBgSurface).Border(1, colLine).InsetShadow(0, 1, 0, 0, colInsetHighlight).Children(func() {
-		ui.Row(c).FillWidth().Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
-			ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-				ui.Text(c, "运行与诊断日志").FontSize(14.5).Bold().TextColor(colText1)
-				logLoc := a.logPath
-				if logLoc == "" {
-					logLoc = filepath.Join(a.state.Root, "logs", "app.log")
-				}
-				ui.Text(c, logLoc+"（自动轮转、已脱敏，不含任何密码或 Token）").FontSize(11.5).TextColor(colText3).SingleLine()
-			})
-			ui.Row(c).Gap(6).Shrink(0).Children(func() {
-				if subtleButton(c, "log-refresh", "刷新日志", svgRefresh, a.busy).Clicked() {
-					a.refreshLogs()
-					a.message = "已刷新最新运行日志。"
-				}
-				if subtleButton(c, "log-copy", "复制日志", svgCopy, a.logText == "").Clicked() {
-					a.copyText(a.logText)
-					a.message = "已复制运行日志到剪贴板。"
-				}
-				if subtleButton(c, "log-open-dir", "打开日志目录", svgFolder, a.busy).Clicked() {
-					dir := filepath.Join(a.state.Root, "logs")
-					if a.logPath != "" {
-						dir = filepath.Dir(a.logPath)
-					}
-					a.openFolder(dir)
-				}
-				if dangerGhostButton(c, "log-clear", "清空日志", a.busy || a.logText == "").Clicked() {
-					a.work("清空运行日志", func() (any, error) { return nil, a.manager.ClearLogs() }, func(any) {
-						a.refreshLogs()
-					})
-				}
-			})
-		})
-		displayLog := a.logText
-		if displayLog == "" {
-			displayLog = "暂无运行日志。执行同步、安装、扫描或连接测试后将自动记录在此。"
-		}
-		ui.TextArea(c.Key("runtime-log-viewer"), &displayLog).Label("运行与诊断日志").ReadOnly(true).Height(220)
+	segmentedTabs(c, "history-tabs", &a.historyTab, []tabOption{
+		{id: "logs", label: "运行日志"},
+		{id: "events", label: "操作流水", badge: fmt.Sprintf("%d", len(a.state.Events))},
+		{id: "backups", label: "备份恢复", badge: fmt.Sprintf("%d", len(a.state.Backups)), warn: len(a.state.Backups) > 0},
 	})
 
-	ui.Column(c).FillWidth().Gap(10).Children(func() {
-		ui.Text(c, "最近操作").FontSize(13).Bold().TextColor(colText3)
-		if len(a.state.Events) == 0 {
-			a.empty(c, "还没有操作记录", "你的来源添加、软链接安装、版本更新和副本恢复都会记录在这里。")
-			return
-		}
-		ui.Column(c).FillWidth().Radius(14).Background(colBgSurface).Border(1, colLine).InsetShadow(0, 1, 0, 0, colInsetHighlight).Children(func() {
-			for idx, event := range a.state.Events {
-				row := ui.Row(c.Key(event.ID)).FillWidth().Padding(13, 18).Gap(12).AlignItems(ui.Center)
-				if idx < len(a.state.Events)-1 {
-					row.BorderWidth(0, 0, 1, 0).BorderColor(colLine)
-				}
-				row.Children(func() {
-					statusDot(c, colAccent, 6)
-					ui.Text(c, event.Message).Grow(1).FontSize(13).TextColor(colText1)
-					ui.Text(c, event.Time).FontSize(11.5).TextColor(colText3).SingleLine()
-				})
+	ui.Column(c.Key("history-panel-" + a.historyTab)).FillWidth().Gap(12).Transition(ui.ElementTransition{
+		Duration: 150 * time.Millisecond,
+		Ease:     ui.EaseOut,
+		Enter:    &ui.Motion{Opacity: 0, Y: 5},
+	}).Children(func() {
+		switch a.historyTab {
+		case "backups":
+			if len(a.state.Backups) == 0 {
+				a.empty(c, "当前没有待恢复的备份", "同步覆盖或删除托管技能前，旧副本都会自动保留在此处。")
+				return
 			}
-		})
+			ui.Column(c).FillWidth().Gap(10).Children(func() {
+				for _, backup := range a.state.Backups {
+					ui.Row(c.Key(backup.ID)).FillWidth().Padding(14, 18).Gap(12).Radius(12).Background(colBgSurface).Border(1, colWarnBorder).AlignItems(ui.Center).Children(func() {
+						ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
+							ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+								ui.Text(c, backup.Name).FontSize(14).Bold().TextColor(colText1)
+								statusPill(c, backup.AgentID, nil, colWarn, colWarnSoft)
+								if backup.CreatedAt != "" {
+									ui.Text(c, backup.CreatedAt).FontSize(11).TextColor(colText3).SingleLine()
+								}
+							})
+							ui.Text(c, backup.OriginalPath).FontSize(12).TextColor(colText3).SingleLine()
+						})
+						if subtleButton(c, "restore-"+backup.Name, "恢复副本", nil, a.busy).Clicked() {
+							id := backup.ID
+							a.ask("恢复原副本", "恢复「"+backup.Name+"」接管前的文件，并移除对应安装记录。若目标已被外部修改则停止恢复。", func() {
+								a.work("恢复副本", func() (any, error) { return nil, a.manager.RestoreBackup(id) }, func(any) { a.modal = false })
+							})
+						}
+					})
+				}
+			})
+
+		case "events":
+			if len(a.state.Events) == 0 {
+				a.empty(c, "还没有操作记录", "你的技能托管、自动挂载、同步更新和副本恢复都会记录在这里。")
+				return
+			}
+			ui.Column(c).FillWidth().Radius(14).Background(colBgSurface).Border(1, colLine).InsetShadow(0, 1, 0, 0, colInsetHighlight).Children(func() {
+				for idx, event := range a.state.Events {
+					row := ui.Row(c.Key(event.ID)).FillWidth().Padding(13, 18).Gap(12).AlignItems(ui.Center)
+					if idx < len(a.state.Events)-1 {
+						row.BorderWidth(0, 0, 1, 0).BorderColor(colLine)
+					}
+					row.Children(func() {
+						statusDot(c, colAccent, 6)
+						ui.Text(c, event.Message).Grow(1).FontSize(13).TextColor(colText1)
+						ui.Text(c, event.Time).FontSize(11.5).TextColor(colText3).SingleLine()
+					})
+				}
+			})
+
+		default: // "logs"
+			a.runtimeLogPanel(c)
+		}
 	})
 }
 
 func (a *app) settingsView(c *ui.Context) {
-	a.heading(c, "设置", "配置后台托盘定时检查间隔，并查看桌面与 CLI 共用的本机数据目录。", nil)
-	ui.Column(c).FillWidth().MaxWidth(720).Gap(14).Children(func() {
+	if a.settingsTab == "" {
+		a.settingsTab = "sync"
+	}
+	a.heading(c, "设置", "配置后台定时托管同步与本机数据存储目录。", nil)
+
+	aboutBadge := ""
+	if a.appUpdate != nil {
+		aboutBadge = "新"
+	}
+	segmentedTabs(c, "settings-tabs", &a.settingsTab, []tabOption{
+		{id: "sync", label: "定时同步与后台"},
+		{id: "storage", label: "数据目录与存储"},
+		{id: "about", label: "关于与更新", badge: aboutBadge, warn: a.appUpdate != nil},
+	})
+
+	ui.Column(c.Key("settings-panel-" + a.settingsTab)).FillWidth().MaxWidth(720).Gap(14).Transition(ui.ElementTransition{
+		Duration: 150 * time.Millisecond,
+		Ease:     ui.EaseOut,
+		Enter:    &ui.Motion{Opacity: 0, Y: 5},
+	}).Children(func() {
+		if a.settingsTab == "about" {
+			a.appUpdateSettingsCard(c)
+			return
+		}
+		if a.settingsTab == "storage" {
+			ui.Column(c).FillWidth().Padding(20).Gap(12).Radius(14).Background(colBgSurface).Border(1, colLine).InsetShadow(0, 1, 0, 0, colInsetHighlight).Children(func() {
+				ui.Text(c, "CLI 与桌面共用数据目录").FontSize(15).Bold().TextColor(colText1)
+				ui.Row(c).FillWidth().Padding(12, 14).Radius(9).Background(colBgSubtle).Border(1, colLine).Gap(10).AlignItems(ui.Center).Children(func() {
+					ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
+						ui.Text(c, "托管技能目录（所有 Agent 软链接目标）").FontSize(11.5).TextColor(colText3)
+						ui.Text(c, a.state.SharedRoot).FontSize(12.5).TextColor(colText1).SingleLine()
+					})
+					if subtleButton(c, "open-shared-root", "打开", svgFolder, a.busy).Clicked() {
+						a.openFolder(a.state.SharedRoot)
+					}
+				})
+				ui.Row(c).FillWidth().Padding(12, 14).Radius(9).Background(colBgSubtle).Border(1, colLine).Gap(10).AlignItems(ui.Center).Children(func() {
+					ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
+						ui.Text(c, "管理数据目录（配置、日志、Vault 镜像与备份）").FontSize(11.5).TextColor(colText3)
+						ui.Text(c, a.state.Root).FontSize(12.5).TextColor(colText1).SingleLine()
+					})
+					if subtleButton(c, "open-data-root", "打开", svgFolder, a.busy).Clicked() {
+						a.openFolder(a.state.Root)
+					}
+				})
+				ui.Text(c, "CLI 与原生桌面通过同一操作系统文件锁协调读写，互不冲突。").FontSize(12).TextColor(colText3)
+			})
+			return
+		}
+
 		ui.Column(c).FillWidth().Padding(20).Gap(16).Radius(14).Background(colBgSurface).Border(1, colLine).InsetShadow(0, 1, 0, 0, colInsetHighlight).Children(func() {
-			ui.Text(c, "后台运行与自动更新").FontSize(15).Bold().TextColor(colText1)
+			ui.Text(c, "后台运行与定时托管同步").FontSize(15).Bold().TextColor(colText1)
 			ui.Column(c).Gap(6).Children(func() {
-				ui.Text(c, "自动检查间隔（分钟）").FontSize(13).FontWeight(500).TextColor(colText1)
+				ui.Text(c, "自动同步间隔（分钟）").FontSize(13).FontWeight(500).TextColor(colText1)
 				ui.TextInput(c.Key("interval"), &a.interval).Label("自动检查间隔（分钟）").Width(200)
-				ui.Text(c, "范围 1–10080 分钟；固定版本与存在本地修改的技能始终保持不变。").FontSize(12).TextColor(colText3)
+				ui.Text(c, "范围 1–10080 分钟；应用启动时立即执行一次，之后按此间隔双向同步托管仓库并自动挂载已启用 Agent。").FontSize(12).TextColor(colText3)
 			})
 			ui.Divider(c)
 			ui.Column(c).Gap(6).Children(func() {
@@ -678,26 +962,16 @@ func (a *app) settingsView(c *ui.Context) {
 				if a.trayError != "" {
 					ui.Text(c, a.trayError).FontSize(12).TextColor(colWarn)
 				}
-				ui.Text(c, "退出应用会停止后台检查。此设置不会注册开机启动。").FontSize(12).TextColor(colText3)
+				ui.Text(c, "退出应用会停止后台同步。此设置不会注册开机启动。").FontSize(12).TextColor(colText3)
 			})
-			ui.Row(c).Children(func() {
+			ui.Row(c).Gap(10).Children(func() {
 				if limeButton(c, "save-settings", "保存设置", svgCheck, a.busy || !a.loaded).Clicked() {
 					a.saveSettings()
 				}
+				if subtleButton(c, "settings-sync-now", "立即执行一次同步", svgRefresh, a.busy || !a.loaded).Clicked() {
+					a.syncUnified()
+				}
 			})
-		})
-
-		ui.Column(c).FillWidth().Padding(20).Gap(12).Radius(14).Background(colBgSurface).Border(1, colLine).InsetShadow(0, 1, 0, 0, colInsetHighlight).Children(func() {
-			ui.Text(c, "CLI 与桌面共用数据目录").FontSize(15).Bold().TextColor(colText1)
-			ui.Column(c).Padding(12, 14).Radius(9).Background(colBgSubtle).Border(1, colLine).Gap(4).Children(func() {
-				ui.Text(c, "托管技能目录（所有 Agent 软链接目标）").FontSize(11.5).TextColor(colText3)
-				ui.Text(c, a.state.SharedRoot).FontSize(12.5).TextColor(colText1)
-			})
-			ui.Column(c).Padding(12, 14).Radius(9).Background(colBgSubtle).Border(1, colLine).Gap(4).Children(func() {
-				ui.Text(c, "管理数据目录").FontSize(11.5).TextColor(colText3)
-				ui.Text(c, a.state.Root).FontSize(12.5).TextColor(colText1)
-			})
-			ui.Text(c, "CLI 与原生桌面通过同一操作系统文件锁协调读写。").FontSize(12).TextColor(colText3)
 		})
 	})
 }

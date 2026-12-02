@@ -6,6 +6,7 @@ import (
 	"log"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -31,6 +32,12 @@ type app struct {
 	sourceFilter                                    string
 	cmdQuery                                        string
 	detailTab                                       string
+	sidebarExpanded                                 bool
+	vaultTab                                        string
+	agentsTab                                       string
+	historyTab                                      string
+	settingsTab                                     string
+	expandedAgents                                  map[string]bool
 	selected                                        map[string]bool
 	tables                                          map[string]*ui.ListState
 	theme                                           *ui.Theme
@@ -46,6 +53,8 @@ type app struct {
 	content                                         string
 	confirmTitle, confirmText                       string
 	confirmAction                                   func()
+	deleteSkillName                                 string
+	deleteConfirmChecked                            bool
 	interval                                        string
 	keepRunning                                     bool
 	trayError                                       string
@@ -54,6 +63,13 @@ type app struct {
 	wizard                                          vaultWizard
 	logText                                         string
 	logPath                                         string
+	logLevelFilter                                  string
+	logSearch                                       string
+	logSelected                                     int
+	logListState                                    *ui.ListState
+	appUpdate                                       *mygo.Update
+	updateChecking                                  bool
+	updateStatus                                    string
 }
 
 type addForm struct {
@@ -79,18 +95,27 @@ func Run() error {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	a := &app{
-		manager:      manager,
-		ctx:          ctx,
-		cancel:       cancel,
-		page:         "skills",
-		filter:       "全部技能",
-		sourceFilter: "全部来源",
-		detailTab:    "md",
-		selected:     map[string]bool{},
-		tables:       map[string]*ui.ListState{},
-		interval:     "60",
-		keepRunning:  true,
-		theme:        theme(),
+		manager:         manager,
+		ctx:             ctx,
+		cancel:          cancel,
+		page:            "skills",
+		filter:          "全部技能",
+		sourceFilter:    "全部来源",
+		detailTab:       "md",
+		sidebarExpanded: true,
+		vaultTab:        "queue",
+		agentsTab:       "detected",
+		historyTab:      "logs",
+		settingsTab:     "sync",
+		expandedAgents:  map[string]bool{},
+		selected:        map[string]bool{},
+		tables:          map[string]*ui.ListState{},
+		interval:        "60",
+		keepRunning:     true,
+		logLevelFilter:  "all",
+		logSelected:     -1,
+		logListState:    &ui.ListState{},
+		theme:           theme(),
 	}
 	defer func() { cancel(); a.workers.Wait() }()
 	mygo.App.SetName("Fast Skills")
@@ -131,6 +156,12 @@ func (a *app) ready() {
 		{Label: "Fast Skills", Submenu: []*mygo.MenuItem{
 			{Label: "显示管理窗口", Accelerator: "CmdOrCtrl+Shift+O", Click: func(*mygo.MenuItem, *mygo.Window) { a.show() }},
 			{Label: "命令面板", Accelerator: "CmdOrCtrl+K", Click: func(*mygo.MenuItem, *mygo.Window) { a.openCmdK(); a.show() }},
+			{Label: "检查应用更新…", Click: func(*mygo.MenuItem, *mygo.Window) {
+				a.show()
+				a.page = "settings"
+				a.settingsTab = "about"
+				a.checkAppUpdate(false)
+			}},
 			mygo.Separator(),
 			{Label: "退出 Fast Skills", Role: mygo.RoleQuit},
 		}},
@@ -150,7 +181,13 @@ func (a *app) ready() {
 	mygo.App.SetMenu(menu)
 	trayMenu := mygo.NewMenu([]*mygo.MenuItem{
 		{Label: "显示 Fast Skills", Click: func(*mygo.MenuItem, *mygo.Window) { a.show() }},
-		{Label: "检查更新", Click: func(*mygo.MenuItem, *mygo.Window) { a.sync(nil, false) }},
+		{Label: "立即同步", Click: func(*mygo.MenuItem, *mygo.Window) { a.syncUnified() }},
+		{Label: "检查应用更新…", Click: func(*mygo.MenuItem, *mygo.Window) {
+			a.show()
+			a.page = "settings"
+			a.settingsTab = "about"
+			a.checkAppUpdate(false)
+		}},
 		mygo.Separator(),
 		{Label: "退出 Fast Skills", Role: mygo.RoleQuit},
 	})
@@ -172,6 +209,16 @@ func (a *app) ready() {
 		}
 	})
 	a.refresh()
+	// Silent startup check for new GitHub Releases (non-blocking)
+	a.workers.Add(1)
+	go func() {
+		defer a.workers.Done()
+		select {
+		case <-time.After(4 * time.Second):
+			a.checkAppUpdate(true)
+		case <-a.ctx.Done():
+		}
+	}()
 	a.workers.Add(1)
 	go func() {
 		defer a.workers.Done()
@@ -183,6 +230,10 @@ func (a *app) ready() {
 			if snapshotErr != nil && err == nil {
 				err = snapshotErr
 			}
+			var logText, logPath string
+			if lt, lp, lErr := a.manager.ReadLogs(300); lErr == nil {
+				logText, logPath = lt, lp
+			}
 			a.win.Update(func() {
 				if a.closing.Load() {
 					return
@@ -190,15 +241,27 @@ func (a *app) ready() {
 				if snapshotErr == nil {
 					a.state = state
 				}
-				if err != nil && core.ErrorCode(err) != "BUSY" {
-					a.failure = "后台检查：" + err.Error()
+				if logPath != "" {
+					a.logText, a.logPath = logText, logPath
 				}
+				if err != nil && core.ErrorCode(err) != "BUSY" {
+					a.failure = "后台同步：" + err.Error()
+				}
+				pushed, pulled, deleted := 0, 0, 0
 				for _, r := range results {
-					if r.Status == "error" {
+					switch r.Status {
+					case "error":
 						a.failure = r.Error
-					} else if r.Status == "updated" {
-						a.message = "后台已更新「" + r.Name + "」。"
+					case "pushed":
+						pushed++
+					case "updated":
+						pulled++
+					case "deleted":
+						deleted++
 					}
+				}
+				if pushed+pulled+deleted > 0 {
+					a.message = fmt.Sprintf("后台同步完成：推送 %d 项，拉取 %d 项，移除 %d 项。", pushed, pulled, deleted)
 				}
 			})
 		})
@@ -317,6 +380,77 @@ func (a *app) sync(ids []string, apply bool) {
 				a.failure = "「" + r.Name + "」：" + r.Error
 			}
 		}
+	})
+}
+
+func (a *app) syncUnified() {
+	if a.state.Vault != nil {
+		a.syncVault(nil)
+		return
+	}
+	a.work("同步托管技能与 Agent 挂载", func() (any, error) {
+		a.reportProgress("同步托管技能", "正在巡检并补齐已启用 Agent 的软链接…", 0.45)
+		mounted, err := a.manager.ReconcileAutoMounts()
+		if err != nil {
+			return nil, err
+		}
+		var gitResults []core.SyncResult
+		for _, s := range a.state.Sources {
+			if s.Type == "git" {
+				gitResults, err = a.manager.Sync(a.ctx, core.SyncOptions{Apply: true})
+				break
+			}
+		}
+		return struct {
+			mounted int
+			git     []core.SyncResult
+		}{mounted, gitResults}, err
+	}, func(value any) {
+		res := value.(struct {
+			mounted int
+			git     []core.SyncResult
+		})
+		for _, r := range res.git {
+			if r.Status == "error" {
+				a.failure = "「" + r.Name + "」：" + r.Error
+			}
+		}
+		if res.mounted > 0 {
+			a.message = fmt.Sprintf("同步完成，已自动挂载 %d 个 Agent 软链接。", res.mounted)
+		} else {
+			a.message = "全部托管技能与已启用 Agent 软链接已是最新。"
+		}
+	})
+}
+
+func (a *app) openDeleteSkill(name string) {
+	a.deleteSkillName = name
+	a.deleteConfirmChecked = false
+	a.dialog = "delete-skill"
+	a.modal = true
+	a.failure = ""
+}
+
+func (a *app) quickHostSkills(paths []string) {
+	a.work("快速托管技能", func() (any, error) {
+		a.reportProgress("快速托管技能", "正在登记技能、自动挂载至已启用 Agent 并同步仓库…", 0.45)
+		adopted, mounted, sum, err := a.manager.QuickHostManagedSkills(a.ctx, paths)
+		return struct {
+			adopted []string
+			mounted int
+			sum     core.VaultSyncSummary
+		}{adopted, mounted, sum}, err
+	}, func(value any) {
+		res := value.(struct {
+			adopted []string
+			mounted int
+			sum     core.VaultSyncSummary
+		})
+		msg := fmt.Sprintf("已快速托管 %d 个技能（%s），自动挂载 %d 个 Agent 软链", len(res.adopted), strings.Join(res.adopted, "、"), res.mounted)
+		if len(res.sum.Pushed) > 0 {
+			msg += fmt.Sprintf("，并推送 %d 项至托管仓库", len(res.sum.Pushed))
+		}
+		a.message = msg + "。"
 	})
 }
 

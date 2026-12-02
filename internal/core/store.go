@@ -50,7 +50,9 @@ func DefaultConfig(home string) Config {
 func (s *Store) Read() (Config, error) {
 	data, err := os.ReadFile(s.File)
 	if os.IsNotExist(err) {
-		return DefaultConfig(s.Home), nil
+		cfg := DefaultConfig(s.Home)
+		mergeBuiltInAgents(&cfg, s.Home, s.Root)
+		return cfg, nil
 	}
 	config := Config{Settings: Settings{KeepRunning: true}}
 	if err == nil {
@@ -59,13 +61,13 @@ func (s *Store) Read() (Config, error) {
 	if err != nil || config.Version != 1 || config.Agents == nil || config.Sources == nil || config.Installs == nil || config.Backups == nil || config.Events == nil || config.Settings.IntervalMinutes < 1 || config.Settings.IntervalMinutes > 10080 {
 		return Config{}, problem("INVALID_CONFIG", "无法读取配置，原文件已保留。请检查："+s.File)
 	}
-	mergeBuiltInAgents(&config, s.Home)
+	mergeBuiltInAgents(&config, s.Home, s.Root)
 	return config, nil
 }
 
-func mergeBuiltInAgents(config *Config, home string) {
+func mergeBuiltInAgents(config *Config, home, storeRoot string) int {
 	if home == "" {
-		return
+		return 0
 	}
 	dismissed := map[string]bool{}
 	for _, id := range config.DismissedAgents {
@@ -81,21 +83,27 @@ func mergeBuiltInAgents(config *Config, home string) {
 			existingPath[filepath.Clean(ag.Path)] = true
 		}
 	}
-	for _, candidate := range builtInAddedAgents(home) {
-		if dismissed[candidate.ID] || existingID[candidate.ID] {
-			continue
-		}
+	added := 0
+	addCandidate := func(candidate Agent) {
 		canon, err := canonicalPath(candidate.Path)
 		if err != nil {
 			canon = filepath.Clean(candidate.Path)
 		}
-		if existingPath[canon] {
-			continue
+		if dismissed[candidate.ID] || dismissed[canon] || existingID[candidate.ID] || existingPath[canon] {
+			return
 		}
 		config.Agents = append(config.Agents, candidate)
 		existingID[candidate.ID] = true
 		existingPath[canon] = true
+		added++
 	}
+	for _, candidate := range builtInAddedAgents(home) {
+		addCandidate(candidate)
+	}
+	for _, candidate := range discoverDetectedAgents(home, storeRoot) {
+		addCandidate(candidate)
+	}
+	return added
 }
 
 func (s *Store) lock() (func() error, error) {

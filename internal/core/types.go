@@ -25,9 +25,19 @@ type Agent struct {
 	ID           string `json:"id"`
 	Name         string `json:"name"`
 	Path         string `json:"path"`
+	AutoMount    *bool  `json:"autoMount,omitempty"`
 	Exists       bool   `json:"exists,omitempty"`
 	Detected     bool   `json:"detected,omitempty"`
 	InstallCount int    `json:"installCount,omitempty"`
+}
+
+// AutoMountEnabled reports whether managed skills should automatically be symlinked
+// into this agent directory. Detected agents default to enabled unless explicitly toggled off.
+func (a Agent) AutoMountEnabled() bool {
+	if a.AutoMount != nil {
+		return *a.AutoMount
+	}
+	return a.Detected
 }
 
 type Source struct {
@@ -137,6 +147,7 @@ type VaultSkillState struct {
 	BaseHash    string `json:"baseHash"`
 	UpdatedAt   string `json:"updatedAt,omitempty"`
 	LastMachine string `json:"lastMachine,omitempty"`
+	DeletedAt   string `json:"deletedAt,omitempty"`
 }
 
 type SSHStatus struct {
@@ -177,7 +188,7 @@ type CreateRepoInput struct {
 
 type VaultSkillDiff struct {
 	Name          string `json:"name"`
-	Status        string `json:"status"` // synced | push | pull | conflict | local-only
+	Status        string `json:"status"` // synced | push | pull | delete-local | conflict
 	LocalHash     string `json:"localHash,omitempty"`
 	RemoteHash    string `json:"remoteHash,omitempty"`
 	BaseHash      string `json:"baseHash,omitempty"`
@@ -192,7 +203,9 @@ type VaultSkillDiff struct {
 type VaultSyncSummary struct {
 	Pushed    []string `json:"pushed"`
 	Pulled    []string `json:"pulled"`
+	Deleted   []string `json:"deleted,omitempty"`
 	Conflicts []string `json:"conflicts"`
+	Mounted   int      `json:"mounted,omitempty"`
 }
 
 type ParsedInput struct {
@@ -210,9 +223,10 @@ type ParsedInput struct {
 
 type State struct {
 	Config
-	Skills     []Skill `json:"skills"`
-	Root       string  `json:"root"`
-	SharedRoot string  `json:"sharedRoot"`
+	Skills          []Skill `json:"skills"`
+	UnmanagedSkills []Skill `json:"unmanagedSkills,omitempty"`
+	Root            string  `json:"root"`
+	SharedRoot      string  `json:"sharedRoot"`
 }
 
 type SourceInput struct {

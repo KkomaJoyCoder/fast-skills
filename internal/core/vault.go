@@ -25,9 +25,37 @@ type vaultManifest struct {
 }
 
 type vaultManifestEntry struct {
-	Hash      string `json:"hash"`
-	UpdatedAt string `json:"updatedAt"`
-	Machine   string `json:"machine"`
+	Hash      string `json:"hash,omitempty"`
+	UpdatedAt string `json:"updatedAt,omitempty"`
+	Machine   string `json:"machine,omitempty"`
+	Deleted   bool   `json:"deleted,omitempty"`
+	DeletedAt string `json:"deletedAt,omitempty"`
+}
+
+func parseVaultTime(s string) time.Time {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return time.Time{}
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02 15:04:05"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.UTC()
+		}
+	}
+	return time.Time{}
+}
+
+func setDirModTime(dir string, t time.Time) {
+	if t.IsZero() {
+		return
+	}
+	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		_ = os.Chtimes(p, t, t)
+		return nil
+	})
 }
 
 func (m *Manager) vaultRepoDir() string {
@@ -46,8 +74,24 @@ func defaultMachineName() string {
 	return strings.TrimSuffix(strings.TrimSpace(h), ".local")
 }
 
+// shouldIgnoreSkillEntry skips VCS metadata, OS junk, and transient dependency/bytecode
+// caches so local and remote Vault hashes always converge cleanly without syncing bloat.
+func shouldIgnoreSkillEntry(name string, isDir bool) bool {
+	if isDir {
+		switch name {
+		case ".git", "node_modules", "__pycache__", ".fast-skills-backups", ".venv", "venv":
+			return true
+		}
+		return false
+	}
+	if name == ".DS_Store" || strings.HasPrefix(name, "._") || strings.HasSuffix(name, ".pyc") || strings.HasSuffix(name, ".pyo") {
+		return true
+	}
+	return false
+}
+
 // hashSkillDir computes a deterministic content hash across all files in dir,
-// ignoring .git and .DS_Store, so multi-machine sync never depends on filesystem mtime.
+// ignoring transient caches/metadata, so multi-machine sync never depends on filesystem mtime.
 func hashSkillDir(dir string) (string, error) {
 	info, err := os.Stat(dir)
 	if os.IsNotExist(err) {
@@ -65,7 +109,7 @@ func hashSkillDir(dir string) (string, error) {
 			return walkErr
 		}
 		name := d.Name()
-		if name == ".git" || name == ".DS_Store" {
+		if path != dir && shouldIgnoreSkillEntry(name, d.IsDir()) {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
@@ -300,7 +344,7 @@ func (m *Manager) ConfigureVault(ctx context.Context, cfg VaultConfig) (VaultCon
 		cfg.Branch = "main"
 	}
 	if cfg.Strategy == "" {
-		cfg.Strategy = "safe"
+		cfg.Strategy = "lww"
 	}
 	if cfg.MachineName == "" {
 		cfg.MachineName = defaultMachineName()
@@ -501,6 +545,9 @@ func (m *Manager) VaultStatus(ctx context.Context) ([]VaultSkillDiff, error) {
 	for name := range remoteHashes {
 		allNames[name] = true
 	}
+	for name := range remoteMF.Skills {
+		allNames[name] = true
+	}
 	for name := range vault.Tracked {
 		allNames[name] = true
 	}
@@ -513,48 +560,74 @@ func (m *Manager) VaultStatus(ctx context.Context) ([]VaultSkillDiff, error) {
 
 	diffs := make([]VaultSkillDiff, 0, len(names))
 	for _, name := range names {
-		tracked, isTracked := vault.Tracked[name]
+		tracked := vault.Tracked[name]
 		sk, hasLocal := localByName[name]
 		rHash := remoteHashes[name]
+		rEntry := remoteMF.Skills[name]
 
-		var lHash, lContent, desc string
+		// Skip skills already absent on both sides (e.g., completed deletions)
+		if !hasLocal && rHash == "" {
+			continue
+		}
+
+		var lHash, lContent, desc, lTimeStr string
+		var lModTime time.Time
 		if hasLocal {
 			lHash, _ = hashSkillDir(sk.Path)
+			lModTime = skillDirModTime(sk.Path).UTC()
+			if !lModTime.IsZero() {
+				lTimeStr = lModTime.Format(time.RFC3339Nano)
+			}
 			if raw, err := os.ReadFile(filepath.Join(sk.Path, "SKILL.md")); err == nil {
 				lContent = string(raw)
 			}
 			desc = sk.Description
 		}
 
-		if !isTracked && rHash == "" {
-			diffs = append(diffs, VaultSkillDiff{
-				Name: name, Status: "local-only", LocalHash: lHash, Description: desc, LocalContent: lContent,
-			})
-			continue
-		}
-
+		rModTime := parseVaultTime(rEntry.UpdatedAt)
+		rDelTime := parseVaultTime(rEntry.DeletedAt)
 		base := tracked.BaseHash
 		st := "synced"
+		remoteTimeDisplay := rEntry.UpdatedAt
+
 		switch {
+		case hasLocal && rHash == "":
+			if rEntry.Deleted && !rDelTime.IsZero() && (lModTime.IsZero() || !lModTime.After(rDelTime)) {
+				st = "delete-local"
+				remoteTimeDisplay = rEntry.DeletedAt
+			} else {
+				// Unified hosting: any managed skill not yet in remote vault is queued for push
+				st = "push"
+			}
+		case !hasLocal && rHash != "":
+			st = "pull"
 		case lHash == rHash && lHash != "":
 			st = "synced"
-		case lHash != "" && (rHash == "" || (lHash != base && rHash == base)):
+		case base != "" && lHash != base && rHash == base:
 			st = "push"
-		case rHash != "" && (lHash == "" || (lHash == base && rHash != base)):
+		case base != "" && lHash == base && rHash != base:
 			st = "pull"
-		case lHash != base && rHash != base && lHash != rHash:
-			st = "conflict"
+		default:
+			// Both sides modified or first-time convergence across machines
+			if vault.Strategy == "lww" {
+				if !rModTime.IsZero() && rModTime.After(lModTime) {
+					st = "pull"
+				} else {
+					st = "push"
+				}
+			} else {
+				st = "conflict"
+			}
 		}
 
-		rEntry := remoteMF.Skills[name]
 		diffs = append(diffs, VaultSkillDiff{
 			Name:          name,
 			Status:        st,
 			LocalHash:     lHash,
 			RemoteHash:    rHash,
 			BaseHash:      base,
-			LocalTime:     tracked.UpdatedAt,
-			RemoteTime:    rEntry.UpdatedAt,
+			LocalTime:     lTimeStr,
+			RemoteTime:    remoteTimeDisplay,
 			RemoteMachine: rEntry.Machine,
 			LocalContent:  lContent,
 			RemoteContent: remoteContents[name],
@@ -565,8 +638,10 @@ func (m *Manager) VaultStatus(ctx context.Context) ([]VaultSkillDiff, error) {
 }
 
 // VaultSync executes multi-machine sync according to the configured strategy
-// (pushing local-ahead skills, pulling remote-ahead skills, and handling conflicts).
+// (default latest-wins: pushing newer local skills, pulling newer remote skills,
+// applying remote delete tombstones safely with backups, and auto-mounting enabled Agents).
 func (m *Manager) VaultSync(ctx context.Context, onlySkills []string) (VaultSyncSummary, error) {
+	start := time.Now()
 	diffs, err := m.VaultStatus(ctx)
 	if err != nil {
 		return VaultSyncSummary{}, err
@@ -584,11 +659,12 @@ func (m *Manager) VaultSync(ctx context.Context, onlySkills []string) (VaultSync
 	// Sync working tree of vault mirror to origin/<branch> if it exists
 	if _, err := m.gitVault(ctx, vault, repoDir, "rev-parse", "--verify", "origin/"+vault.Branch); err == nil {
 		_, _ = m.gitVault(ctx, vault, repoDir, "checkout", "-B", vault.Branch, "origin/"+vault.Branch)
+		_, _ = m.gitVault(ctx, vault, repoDir, "clean", "-fdx")
 	} else {
 		_, _ = m.gitVault(ctx, vault, repoDir, "checkout", "-B", vault.Branch)
 	}
 
-	summary := VaultSyncSummary{Pushed: []string{}, Pulled: []string{}, Conflicts: []string{}}
+	summary := VaultSyncSummary{Pushed: []string{}, Pulled: []string{}, Deleted: []string{}, Conflicts: []string{}}
 	mf := readVaultManifest(repoDir)
 	_, catalog := m.catalog(config)
 	localByName := map[string]Skill{}
@@ -599,6 +675,7 @@ func (m *Manager) VaultSync(ctx context.Context, onlySkills []string) (VaultSync
 	needPush := false
 	updates := map[string]VaultSkillState{}
 	newSources := []string{}
+	deleteLocalNames := []string{}
 	detachedGitSources := map[string]string{} // sourceID -> new shared path
 	newBackups := []Backup{}
 
@@ -609,10 +686,12 @@ func (m *Manager) VaultSync(ctx context.Context, onlySkills []string) (VaultSync
 		action := d.Status
 		if action == "conflict" {
 			if vault.Strategy == "lww" && len(onlySkills) == 0 {
-				if d.LocalTime >= d.RemoteTime {
-					action = "push"
-				} else {
+				lT := parseVaultTime(d.LocalTime)
+				rT := parseVaultTime(d.RemoteTime)
+				if !rT.IsZero() && rT.After(lT) {
 					action = "pull"
+				} else {
+					action = "push"
 				}
 			} else {
 				summary.Conflicts = append(summary.Conflicts, d.Name)
@@ -627,12 +706,16 @@ func (m *Manager) VaultSync(ctx context.Context, onlySkills []string) (VaultSync
 				continue
 			}
 			dest := filepath.Join(repoDir, "skills", d.Name)
-			if err := replaceDirAtomic(sk.Path, dest); err != nil {
+			if err := replaceDirAtomicFiltered(sk.Path, dest); err != nil {
 				return summary, err
 			}
-			now := timestamp()
-			mf.Skills[d.Name] = vaultManifestEntry{Hash: d.LocalHash, UpdatedAt: now, Machine: vault.MachineName}
-			updates[d.Name] = VaultSkillState{BaseHash: d.LocalHash, UpdatedAt: now, LastMachine: vault.MachineName}
+			modTime := skillDirModTime(sk.Path).UTC()
+			if modTime.IsZero() {
+				modTime = time.Now().UTC()
+			}
+			ts := modTime.Format(time.RFC3339Nano)
+			mf.Skills[d.Name] = vaultManifestEntry{Hash: d.LocalHash, UpdatedAt: ts, Machine: vault.MachineName}
+			updates[d.Name] = VaultSkillState{BaseHash: d.LocalHash, UpdatedAt: ts, LastMachine: vault.MachineName}
 			summary.Pushed = append(summary.Pushed, d.Name)
 			needPush = true
 
@@ -649,7 +732,8 @@ func (m *Manager) VaultSync(ctx context.Context, onlySkills []string) (VaultSync
 					}
 				}
 			}
-			if _, statErr := os.Stat(targetDest); statErr == nil && d.Status == "conflict" {
+			// Always back up existing local copy before overwriting with remote version
+			if _, statErr := os.Stat(targetDest); statErr == nil && d.LocalHash != "" && d.LocalHash != d.RemoteHash {
 				if bk, bkErr := m.backupSkillDir(d.Name, targetDest); bkErr == nil {
 					newBackups = append(newBackups, bk)
 				}
@@ -657,12 +741,22 @@ func (m *Manager) VaultSync(ctx context.Context, onlySkills []string) (VaultSync
 			if err := replaceDirAtomic(src, targetDest); err != nil {
 				return summary, err
 			}
-			now := timestamp()
-			updates[d.Name] = VaultSkillState{BaseHash: d.RemoteHash, UpdatedAt: now, LastMachine: d.RemoteMachine}
+			if rTime := parseVaultTime(d.RemoteTime); !rTime.IsZero() {
+				setDirModTime(targetDest, rTime)
+			}
+			remoteTS := d.RemoteTime
+			if remoteTS == "" {
+				remoteTS = timestamp()
+			}
+			updates[d.Name] = VaultSkillState{BaseHash: d.RemoteHash, UpdatedAt: remoteTS, LastMachine: d.RemoteMachine}
 			summary.Pulled = append(summary.Pulled, d.Name)
 			if _, exists := localByName[d.Name]; !exists {
 				newSources = append(newSources, targetDest)
 			}
+
+		case "delete-local":
+			deleteLocalNames = append(deleteLocalNames, d.Name)
+			updates[d.Name] = VaultSkillState{DeletedAt: d.RemoteTime, UpdatedAt: timestamp(), LastMachine: d.RemoteMachine}
 		}
 	}
 
@@ -689,6 +783,15 @@ func (m *Manager) VaultSync(ctx context.Context, onlySkills []string) (VaultSync
 		_, _ = m.AddSource(ctx, SourceInput{Type: "local", Path: path})
 	}
 
+	// Apply remote delete tombstones locally (backing up before removal)
+	for _, name := range deleteLocalNames {
+		if delErr := m.removeLocalManagedSkill(name); delErr != nil {
+			m.LogWarn("vault.sync", fmt.Sprintf("apply remote delete for %s failed: %v", name, delErr))
+			continue
+		}
+		summary.Deleted = append(summary.Deleted, name)
+	}
+
 	err = m.store.update(func(cfg *Config, _ *transaction) error {
 		if cfg.Vault == nil {
 			return nil
@@ -713,12 +816,192 @@ func (m *Manager) VaultSync(ctx context.Context, onlySkills []string) (VaultSync
 		}
 		cfg.Vault.LastSyncAt = timestamp()
 		cfg.Backups = append(newBackups, cfg.Backups...)
-		if len(summary.Pushed) > 0 || len(summary.Pulled) > 0 {
-			record(cfg, "vault.sync", fmt.Sprintf("多机同步完成：推送 %d 项，拉取 %d 项。", len(summary.Pushed), len(summary.Pulled)), nil)
+		if len(summary.Pushed) > 0 || len(summary.Pulled) > 0 || len(summary.Deleted) > 0 {
+			record(cfg, "vault.sync", fmt.Sprintf("多机同步完成：推送 %d 项，拉取 %d 项，移除 %d 项。", len(summary.Pushed), len(summary.Pulled), len(summary.Deleted)), nil)
 		}
 		return nil
 	})
-	return summary, err
+	if err != nil {
+		return summary, err
+	}
+
+	// Automatically mount all managed skills into all enabled Agents
+	if mounted, mountErr := m.ReconcileAutoMounts(); mountErr != nil {
+		m.LogWarn("vault.sync", fmt.Sprintf("auto-mount after sync failed: %v", mountErr))
+	} else {
+		summary.Mounted = mounted
+	}
+
+	m.LogInfo("vault.sync", fmt.Sprintf("同步完成 (%dms): 推送=%d %v, 拉取=%d %v, 移除=%d %v, 冲突=%d %v, 自动挂载=%d",
+		time.Since(start).Milliseconds(),
+		len(summary.Pushed), summary.Pushed,
+		len(summary.Pulled), summary.Pulled,
+		len(summary.Deleted), summary.Deleted,
+		len(summary.Conflicts), summary.Conflicts,
+		summary.Mounted,
+	))
+	return summary, nil
+}
+
+// removeLocalManagedSkill backs up the managed skill directory, unlinks all Agent symlinks
+// for that skill, removes the local managed directory, and deletes its Source entry.
+func (m *Manager) removeLocalManagedSkill(skillName string) error {
+	skillName = strings.TrimSpace(skillName)
+	if skillName == "" {
+		return problem("INVALID_INPUT", "技能名称不能为空。")
+	}
+	managedRoot, _ := canonicalPath(m.managedSkillsRoot())
+
+	return m.store.update(func(cfg *Config, _ *transaction) error {
+		matchedSourceIDs := map[string]bool{}
+		var localDirs []string
+		for _, src := range cfg.Sources {
+			if src.SkillName == skillName || src.Name == skillName {
+				matchedSourceIDs[src.ID] = true
+				if src.SharedPath != "" {
+					localDirs = append(localDirs, src.SharedPath)
+				} else if src.Type == "local" && src.Path != "" {
+					localDirs = append(localDirs, src.Path)
+				}
+			}
+		}
+		sharedPath := m.sharedSkillPath(skillName)
+		if !slices.Contains(localDirs, sharedPath) {
+			localDirs = append(localDirs, sharedPath)
+		}
+
+		// 1. Remove managed Agent symlinks & install records
+		keptInstalls := make([]Install, 0, len(cfg.Installs))
+		for _, ins := range cfg.Installs {
+			if ins.Name != skillName && !matchedSourceIDs[ins.SourceID] {
+				keptInstalls = append(keptInstalls, ins)
+				continue
+			}
+			st, _ := installationStatus(ins)
+			if st == "linked" || st == "broken" {
+				_ = os.Remove(ins.Path)
+			}
+		}
+		cfg.Installs = keptInstalls
+
+		// 2. Back up and remove managed local directory (never delete non-managed external paths)
+		backedUp := false
+		for _, dir := range localDirs {
+			info, lErr := lstat(dir)
+			if lErr != nil || info == nil {
+				continue
+			}
+			if !backedUp {
+				if realDir, rErr := filepath.EvalSymlinks(dir); rErr == nil {
+					if bk, bkErr := m.backupSkillDir(skillName, realDir); bkErr == nil {
+						cfg.Backups = append([]Backup{bk}, cfg.Backups...)
+						backedUp = true
+					}
+				}
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				_ = os.Remove(dir)
+			} else if managedRoot != "" && inside(managedRoot, dir) && dir != managedRoot {
+				_ = os.RemoveAll(dir)
+			}
+		}
+
+		// 3. Remove Source entries and any cached git source repo
+		keptSources := make([]Source, 0, len(cfg.Sources))
+		for _, src := range cfg.Sources {
+			if matchedSourceIDs[src.ID] {
+				if src.Type == "git" {
+					_ = os.RemoveAll(filepath.Join(m.store.Root, "sources", src.ID))
+				}
+				continue
+			}
+			keptSources = append(keptSources, src)
+		}
+		cfg.Sources = keptSources
+		record(cfg, "skill.delete", "已删除托管技能「"+skillName+"」（本机旧副本已备份）。", map[string]any{"skill": skillName})
+		return nil
+	})
+}
+
+// DeleteManagedSkill deletes a managed skill locally (backing it up and removing all
+// Agent symlinks) and, when deleteRemote is true and a Vault is configured, pushes a
+// deletion tombstone to the remote repository so other machines remove and back it up
+// on their next sync without resurrecting it.
+func (m *Manager) DeleteManagedSkill(ctx context.Context, skillName string, deleteRemote bool) error {
+	skillName = strings.TrimSpace(skillName)
+	if skillName == "" {
+		return problem("INVALID_INPUT", "技能名称不能为空。")
+	}
+	if err := m.removeLocalManagedSkill(skillName); err != nil {
+		m.LogError("skill.delete", fmt.Sprintf("delete local skill=%s failed: %v", skillName, err))
+		return err
+	}
+
+	cfg, err := m.store.Read()
+	if err != nil {
+		return err
+	}
+	if cfg.Vault == nil || !deleteRemote {
+		m.LogInfo("skill.delete", fmt.Sprintf("deleted skill=%s locally (deleteRemote=%v)", skillName, deleteRemote))
+		return nil
+	}
+
+	vault := *cfg.Vault
+	repoDir, err := m.ensureVaultRepo(ctx, vault)
+	if err != nil {
+		return err
+	}
+	hasRemote, err := m.fetchVaultRemote(ctx, vault, repoDir)
+	if err != nil {
+		return err
+	}
+	if hasRemote {
+		_, _ = m.gitVault(ctx, vault, repoDir, "checkout", "-B", vault.Branch, "origin/"+vault.Branch)
+	} else {
+		_, _ = m.gitVault(ctx, vault, repoDir, "checkout", "-B", vault.Branch)
+	}
+
+	mf := readVaultManifest(repoDir)
+	_ = os.RemoveAll(filepath.Join(repoDir, "skills", skillName))
+	now := timestamp()
+	mf.Skills[skillName] = vaultManifestEntry{
+		Deleted:   true,
+		DeletedAt: now,
+		Machine:   vault.MachineName,
+	}
+	if err := writeVaultManifest(repoDir, mf); err != nil {
+		return err
+	}
+	if _, err := m.gitVault(ctx, vault, repoDir, "add", "-A"); err != nil {
+		return err
+	}
+	if statusOut, _ := m.gitVault(ctx, vault, repoDir, "status", "--porcelain"); statusOut != "" {
+		msg := fmt.Sprintf("delete(%s): %s", vault.MachineName, skillName)
+		if _, err := m.gitVault(ctx, vault, repoDir, "commit", "-m", msg); err != nil {
+			return err
+		}
+		if _, err := m.gitVault(ctx, vault, repoDir, "push", "-u", "origin", vault.Branch); err != nil {
+			return err
+		}
+	}
+
+	err = m.store.update(func(c *Config, _ *transaction) error {
+		if c.Vault == nil {
+			return nil
+		}
+		if c.Vault.Tracked == nil {
+			c.Vault.Tracked = map[string]VaultSkillState{}
+		}
+		c.Vault.Tracked[skillName] = VaultSkillState{DeletedAt: now, UpdatedAt: now, LastMachine: vault.MachineName}
+		c.Vault.LastSyncAt = now
+		record(c, "vault.delete", "已从个人托管仓库同步删除技能「"+skillName+"」（其他设备下次同步将备份后移除）。", map[string]any{"skill": skillName})
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	m.LogInfo("skill.delete", fmt.Sprintf("deleted skill=%s locally and pushed tombstone to remote vault", skillName))
+	return nil
 }
 
 // ResolveVaultConflict resolves a two-way skill conflict ("local", "remote", or "both"),
@@ -959,13 +1242,13 @@ func skillDirModTime(dir string) time.Time {
 			return nil
 		}
 		name := d.Name()
-		if d.IsDir() {
-			if p != dir && (name == ".git" || name == "node_modules" || name == ".fast-skills-backups") {
+		if p != dir && shouldIgnoreSkillEntry(name, d.IsDir()) {
+			if d.IsDir() {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		if name == ".DS_Store" || strings.HasPrefix(name, "._") {
+		if d.IsDir() {
 			return nil
 		}
 		if info, sErr := d.Info(); sErr == nil {
@@ -1112,6 +1395,9 @@ func (m *Manager) AdoptLocalSkillPlans(ctx context.Context, plans []EnrollSkillP
 			return nil
 		})
 	}
+	if autoMounted, _ := m.ReconcileAutoMounts(); autoMounted > 0 {
+		linkedTotal += autoMounted
+	}
 	return adoptedNames, linkedTotal, nil
 }
 
@@ -1186,6 +1472,44 @@ func replaceDirAtomic(src, dest string) error {
 		_ = os.RemoveAll(tmp)
 		return err
 	}
+	if err := os.RemoveAll(dest); err != nil {
+		_ = os.RemoveAll(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, dest); err != nil {
+		_ = os.RemoveAll(tmp)
+		return err
+	}
+	return nil
+}
+
+// replaceDirAtomicFiltered stages src into dest while skipping transient build/cache
+// entries (node_modules, __pycache__, .DS_Store, *.pyc, etc.) for clean Vault commits.
+func replaceDirAtomicFiltered(src, dest string) error {
+	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.MkdirTemp(filepath.Dir(dest), ".fast-skills-stage-*")
+	if err != nil {
+		return err
+	}
+	if err := copySkill(context.Background(), src, tmp); err != nil {
+		_ = os.RemoveAll(tmp)
+		return err
+	}
+	// Strip ignored cache dirs/files from the staged copy before publishing to Vault repo
+	_ = filepath.WalkDir(tmp, func(p string, d os.DirEntry, wErr error) error {
+		if wErr != nil || p == tmp {
+			return nil
+		}
+		if shouldIgnoreSkillEntry(d.Name(), d.IsDir()) {
+			_ = os.RemoveAll(p)
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+		}
+		return nil
+	})
 	if err := os.RemoveAll(dest); err != nil {
 		_ = os.RemoveAll(tmp)
 		return err

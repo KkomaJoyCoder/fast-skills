@@ -2,11 +2,14 @@ package core
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
+	"strings"
 )
 
 type Options struct{ Root, Home string }
@@ -297,7 +300,105 @@ func (m *Manager) Snapshot() (State, error) {
 		}
 		config.Agents[i].Detected = m.detectAgentInstalled(config.Agents[i])
 	}
-	return State{Config: config, Skills: skills, Root: m.store.Root, SharedRoot: m.managedSkillsRoot()}, nil
+	unmanaged := m.scanUnmanagedManagedRootSkills(skills)
+	return State{Config: config, Skills: skills, UnmanagedSkills: unmanaged, Root: m.store.Root, SharedRoot: m.managedSkillsRoot()}, nil
+}
+
+// scanUnmanagedManagedRootSkills scans ~/.fast-skills/skills for valid skill directories
+// dropped directly by Code Agents or users that are not yet registered in config.Sources.
+func (m *Manager) scanUnmanagedManagedRootSkills(registered []Skill) []Skill {
+	root := m.managedSkillsRoot()
+	if info, err := os.Stat(root); err != nil || !info.IsDir() {
+		return nil
+	}
+	res, err := ScanSkills(root, true, 3)
+	if err != nil || len(res.Skills) == 0 {
+		return nil
+	}
+	regPaths := map[string]bool{}
+	regNames := map[string]bool{}
+	for _, sk := range registered {
+		regNames[sk.Name] = true
+		if real, rErr := filepath.EvalSymlinks(sk.Path); rErr == nil {
+			regPaths[real] = true
+		}
+		if canon, cErr := canonicalPath(sk.Path); cErr == nil {
+			regPaths[canon] = true
+		}
+	}
+	unmanaged := []Skill{}
+	for _, sk := range res.Skills {
+		if regNames[sk.Name] {
+			continue
+		}
+		if real, rErr := filepath.EvalSymlinks(sk.Path); rErr == nil && regPaths[real] {
+			continue
+		}
+		if canon, cErr := canonicalPath(sk.Path); cErr == nil && regPaths[canon] {
+			continue
+		}
+		sk.SourceType = "unmanaged"
+		unmanaged = append(unmanaged, sk)
+	}
+	sort.Slice(unmanaged, func(i, j int) bool { return unmanaged[i].Name < unmanaged[j].Name })
+	return unmanaged
+}
+
+// QuickHostManagedSkills registers unmanaged skill directories found inside ~/.fast-skills/skills,
+// auto-mounts them into all enabled Agents, and pushes them to the personal Vault if configured.
+// If paths is empty, all currently unmanaged skills in ~/.fast-skills/skills are hosted.
+func (m *Manager) QuickHostManagedSkills(ctx context.Context, paths []string) ([]string, int, VaultSyncSummary, error) {
+	snap, err := m.Snapshot()
+	if err != nil {
+		return nil, 0, VaultSyncSummary{}, err
+	}
+	targets := paths
+	if len(targets) == 0 {
+		for _, sk := range snap.UnmanagedSkills {
+			targets = append(targets, sk.Path)
+		}
+	}
+	if len(targets) == 0 {
+		return nil, 0, VaultSyncSummary{}, nil
+	}
+
+	adopted := []string{}
+	for _, rawPath := range targets {
+		p := strings.TrimSpace(rawPath)
+		if p == "" {
+			continue
+		}
+		src, addErr := m.AddSource(ctx, SourceInput{Type: "local", Path: p})
+		if addErr != nil {
+			if ErrorCode(addErr) == "SOURCE_EXISTS" {
+				continue
+			}
+			return adopted, 0, VaultSyncSummary{}, addErr
+		}
+		if src.SkillName != "" {
+			adopted = append(adopted, src.SkillName)
+		}
+	}
+
+	mounted, mountErr := m.ReconcileAutoMounts()
+	if mountErr != nil {
+		m.LogWarn("quick-host", fmt.Sprintf("auto-mount after quick host failed: %v", mountErr))
+	}
+
+	var syncSummary VaultSyncSummary
+	if snap.Vault != nil && len(adopted) > 0 {
+		if sum, syncErr := m.VaultSync(ctx, adopted); syncErr != nil {
+			m.LogWarn("quick-host", fmt.Sprintf("vault sync after quick host failed: %v", syncErr))
+			return adopted, mounted, sum, syncErr
+		} else {
+			syncSummary = sum
+			mounted += sum.Mounted
+		}
+	}
+
+	m.LogInfo("quick-host", fmt.Sprintf("快速托管完成：纳管 %d 项 %v，自动挂载 %d 个 Agent 软链接，推送 %d 项",
+		len(adopted), adopted, mounted, len(syncSummary.Pushed)))
+	return adopted, mounted, syncSummary, nil
 }
 
 // detectAgentInstalled scans the local machine to check whether a Code Agent is actually
@@ -307,10 +408,14 @@ func (m *Manager) detectAgentInstalled(agent Agent) bool {
 	if agent.InstallCount > 0 || agent.Exists {
 		return true
 	}
+	if spec, ok := knownSpecByID(agent.ID); ok {
+		_, found := specDetectedOnHost(spec, m.store.Home, isRealUserHome(m.store.Home))
+		return found
+	}
 	// Check parent config directory (e.g. ~/.claude, ~/.gemini/config, ~/.gemini/antigravity-cli)
 	parent := filepath.Dir(filepath.Clean(agent.Path))
 	homeClean := filepath.Clean(m.store.Home)
-	if parent != "" && parent != homeClean && parent != string(filepath.Separator) {
+	if parent != "" && parent != homeClean && parent != filepath.Join(homeClean, ".config") && parent != string(filepath.Separator) {
 		if info, err := os.Stat(parent); err == nil && info.IsDir() {
 			return true
 		}
