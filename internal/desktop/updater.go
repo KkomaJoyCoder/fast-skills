@@ -9,7 +9,7 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-const fallbackAppVersion = "0.3.1"
+const fallbackAppVersion = "0.3.2"
 
 func (a *app) currentVersion() string {
 	if v := strings.TrimSpace(mygo.App.Version()); v != "" {
@@ -143,7 +143,7 @@ func (a *app) appUpdateSettingsCard(c *ui.Context) {
 						statusPill(c, "有新版 v"+a.appUpdate.Version, svgUp, colWarn, colWarnSoft)
 					}
 				})
-				ui.Text(c, "更新源：GitHub Releases（KkomaJoyCoder/fast-skills-releases · Ed25519 签名校验 + 增量更新）").FontSize(12).TextColor(colText3).SingleLine()
+				ui.Text(c, "更新源：GitHub Releases（KkomaJoyCoder/fast-skills · Ed25519 签名校验 + 增量更新）").FontSize(12).TextColor(colText3).SingleLine()
 			})
 			if subtleButton(c, "check-app-update", "检查应用更新", svgRefresh, a.busy || a.updateChecking).Clicked() {
 				a.checkAppUpdate(false)

@@ -1,95 +1,167 @@
+<div align="center">
+
+<img src="resources/icon.png" width="96" height="96" alt="Fast Skills Icon" />
+
 # Fast Skills
 
-一份技能，连接所有 Agent。Go + MyGo 原生桌面应用和 CLI，共用同一个管理核心，无 Node.js、浏览器或 WebView 运行依赖。
+**一份技能，连接所有 Code Agent · 多机自动托管与同步**
 
-从本地目录或 Git 仓库中选择**单个技能**，默认存放到 `~/.agents/skills/<技能名>`，再按需软链接到 Claude Code、Qoder 或自定义 Agent。不会自动收录整个仓库，也不会接管 Agent 目录中的其他技能。
+*Native desktop & CLI skill manager for AI coding agents — built with Go & MyGo (zero Electron / WebView).*
 
-## 使用桌面应用
+[![License: MIT](https://img.shields.io/badge/License-MIT-ABEE68.svg?style=flat-square)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/KkomaJoyCoder/fast-skills?style=flat-square&color=60a5fa)](https://github.com/KkomaJoyCoder/fast-skills/releases)
+[![Go](https://img.shields.io/badge/Go-1.27+-00ADD8?style=flat-square&logo=go&logoColor=white)](go.mod)
+[![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-8b5cf6?style=flat-square)](https://github.com/KkomaJoyCoder/fast-skills/releases)
 
-本次生成的 macOS 安装包：`build/darwin-universal/fast-skills-0.2.0.dmg`；也可直接打开应用：
+[快速安装](#-快速安装) · [核心特性](#-核心特性) · [架构原理](#-托管与同步原理) · [支持的 Agent](#-支持的-code-agent) · [CLI 命令](#-cli-使用) · [本地开发](#-本地开发)
 
-```sh
-open "build/darwin-universal/Fast Skills.app"
+</div>
+
+---
+
+## 为什么做 Fast Skills？
+
+当你同时使用 **Claude Code**、**Codex**、**Antigravity**、**Qoder**、**Kiro**、**Cursor** 等多个 AI Coding Agent，并且在公司电脑、Mac Mini、个人笔记本之间切换开发时，很快会遇到这些痛点：
+
+- 同一个 `SKILL.md` 在 5、6 个 Agent 目录里散落着不同时期的副本，改一处忘五处；
+- 换一台电脑工作，又要手动到处拷贝技能、重新配置软链接；
+- 某次被 Agent 自己往目录里新放了一个技能，结果其他 Agent 读不到、也没同步到云端仓库。
+
+**Fast Skills** 用一个轻量、纯原生的桌面应用 + CLI 彻底解决这些问题：**一份本地真源 + 个人私有 Git 仓库多机最新胜出同步 + 自动软链接挂载到所有已启用 Agent**。
+
+---
+
+## ✨ 核心特性
+
+| 能力 | 说明 |
+| :--- | :--- |
+| **统一托管真源** | 所有托管技能集中存放于 `~/.fast-skills/skills/`，无论来自本机目录、GitHub / Gitea / GitLab、还是 `npx skills` / Code Agent 自动写入，统一纳管。 |
+| **多机最新胜出同步（LWW）** | 绑定你自己的 GitHub / GitLab / Gitea 私有仓库，按分钟间隔后台自动双向同步；按**真实文件修改时间**判定，最新上传、最旧自动备份后下载最新。 |
+| **Agent 自动挂载与精准探测** | 严格基于真实已安装的 CLI 与 `.app` 探测本机 Agent（拒绝残留空目录误报）；支持按 Agent 勾选「自动挂载」，新增/拉取技能自动软链接到位。 |
+| **自动发现新技能** | 自动扫描 Code Agent 直接写入 `~/.fast-skills/skills/` 的未纳管技能，在技能库顶部一键完成纳管、全 Agent 挂载与仓库推送。 |
+| **跨机安全删除** | 删除托管技能采用**必须勾选的二次确认弹窗**，本地与远端设备删除前均自动留存可恢复备份，通过远端墓碑防止旧机器复活已删技能。 |
+| **原生极速桌面 + Console 日志** | 基于 Go + MyGo 原生渲染，内存占用仅 ~20 MB；左侧菜单支持平滑收起/展开，重信息页 Tab 分块，内置仿 macOS Console 彩色分级日志视图。 |
+| **安全增量自动更新** | 接入 GitHub Releases 原生自动更新，支持 Ed25519 签名校验与 bsdiff 增量包，一键下载重启升级。 |
+
+---
+
+## 🔄 托管与同步原理
+
+```text
+               个人私有 Git 仓库 (GitHub / GitLab / Gitea)
+                                  ▲  ▼
+             启动即同步 · 每 N 分钟定时同步 · 最新修改优先 (LWW)
+                （覆盖/删除前自动备份 · 跨机墓碑防复活）
+                                  ▲  ▼
+                  本机唯一托管真源 ~/.fast-skills/skills/
+                                  │
+                     自动软链接挂载（按 Agent 开关控制）
+        ┌──────────────┬──────────┴──────────┬──────────────┐
+        ▼              ▼                     ▼              ▼
+ ~/.claude/skills  ~/.agents/skills  ~/.gemini/config/skills  ~/.kiro/skills ...
 ```
 
-1. 在“技能库 → 添加技能”输入本地目录或 Git 地址，点击“查找技能”，选择一项后添加。
-2. 本地技能会复制到共享目录，保留原始文件；已经位于共享目录中的技能直接使用。“原地跟踪”可继续使用原位置。
-3. Git 技能在数据目录中保存版本快照，共享位置链接到所跟踪的技能，后续更新保持链接目标稳定。
-4. 选择 Agent，预览安装路径后确认安装。同名副本需要勾选“备份已有副本并接管”，备份保存在目标目录所在的文件系统，可在“操作记录”恢复。
-5. 在“来源跟踪”检查或更新版本。自动更新按技能单独启用，固定版本、已修改的文件和上游删除的技能均会保留当前版本。
+- 在任意一个 Agent 或编辑器里修改托管技能，改的都是 `~/.fast-skills/skills/` 里的同一份实体文件，**所有 Agent 即时生效**，并在下一个同步周期自动推送到你的私有仓库。
+- 未配置远端仓库时，同样支持完整的纯本地统一托管与多 Agent 自动挂载。
 
-默认 Agent 路径为 `.claude/skills`、`.agents/skills`、`.qoder/skills`、`.codex/skills` 和 `.codex-plus/skills`，均相对于用户目录。可在 Agents 中编辑或新增路径。技能放进共享目录后，Codex 可直接使用；其他 Agent 按所选目标建立链接。
+---
 
-“关闭窗口后继续在系统托盘运行”默认开启。关闭主窗口会保留后台定时检查，托盘菜单或再次打开应用可返回窗口。**退出 Fast Skills 会停止后台任务**。托盘不可用时关闭窗口直接退出。不会自动注册开机启动。
+## 🤖 支持的 Code Agent
 
-## CLI
+内置精准探测以下主流工具（同时支持手动添加任意自定义 Agent 目录）：
 
-```sh
-make cli
-./build/fast-skills --help
-./build/fast-skills source inspect ~/my-skills
-./build/fast-skills source add ~/my-skills --skill code-review
-./build/fast-skills source add owner/repo --git --skill skills/code-review --branch main --auto-update
-./build/fast-skills list --json
-./build/fast-skills preview '<技能ID>' --agent claude,qoder
-./build/fast-skills install '<技能ID>' --agent claude,qoder
-./build/fast-skills check
-./build/fast-skills update
-./build/fast-skills watch --interval 60
-```
+| Agent | 默认技能目录 | 探测方式 |
+| :--- | :--- | :--- |
+| **Claude Code** | `~/.claude/skills` | `claude` CLI / `Claude.app` |
+| **Codex / .agents** | `~/.agents/skills`、`~/.codex/skills` | `codex` CLI / `Codex.app` |
+| **Antigravity 客户端 & CLI** | `~/.gemini/config/skills`、`~/.gemini/antigravity-cli/skills` | `Antigravity.app` / `agy` CLI |
+| **Qoder** | `~/.qoder/skills` | `Qoder.app` / `qoder` CLI |
+| **Kiro** | `~/.kiro/skills` | `kiro-cli` / `kiro` / `Kiro.app` |
+| **Cursor** | `~/.cursor/skills` | `cursor` CLI / `Cursor.app` |
+| **Trae / Windsurf** | `~/.trae/skills`、`~/.windsurf/skills` | 对应 CLI / `.app` |
+| **Gemini CLI / OpenCode / Copilot / Factory / Goose / Amp** | 各自标准 `skills/` 目录 | 对应 CLI 二进制 |
 
-`--skill` 使用查找结果中的相对路径；单技能目录可省略。`--in-place` 使用原位置。`source set <ID> --pin / --unpin / --auto-update / --no-auto-update` 修改跟踪策略。
+> **安全边界**：未由 Fast Skills 托管的原有技能不会被擅自改动；接管同名旧目录或同步覆盖旧版本前，都会自动保存可一键还原的备份。
 
-其他命令：`source list/remove`、`agent list/add/set/remove`、`discover`、`uninstall <安装记录ID...>`、`backup list/restore`。`--json` 输出结构化结果；错误输出到 stderr，失败返回非零退出码。`--home <目录>` 或 `FAST_SKILLS_HOME` 指定管理数据目录。桌面和 CLI 通过同一个文件锁协调写入，忙碌时可稍后重试。
+---
 
-原 Web 入口 `serve` 已移除，管理界面使用原生应用。原有技能管理命令和 v1 JSON 配置保留兼容。
+## 📦 快速安装
 
-## 数据与保护规则
+### macOS（Apple Silicon）
 
-- 管理数据默认在 `~/.fast-skills/config.json`，配置版本仍为 1；旧来源没有 `skillPath` 时保留原索引方式。
-- `.lock` 是持久的操作系统锁文件，进程退出或崩溃后内核会释放锁；文件仍存在是正常的，运行期间不要删除它。使用迁移后的程序前应停止旧 Node 进程。
-- 共享技能默认在 `~/.agents/skills`，可选择原地跟踪。卸载只移除受管链接和记录；移除跟踪保留技能文件及快照。
-- 已存在的共享同名技能不会被覆盖；其他受管技能不能通过接管覆盖。
-- 安装批次先检查全部冲突，操作或配置提交失败时回退已执行的文件操作。
-- 目录别名不能重复占有同一安装路径。外部修改的安装路径、失效或越界的资源链接会阻止对应操作。
-- Git 更新只在远端领先且当前目录未修改时切换快照。历史分叉、上游移动/删除技能、无效元数据或更改技能名称时保留当前版本。
-- 使用本机 Git 及其现有 SSH/凭据配置；不保存密码或 token。HTTPS 仓库地址不能包含嵌入式凭据。
-
-## 开发与验证
-
-需要 Git 和 **Go 1.27.3+**。当前锁定 MyGo v0.10.0。macOS/Linux 没有 Go 时，可使用项目内安装，不修改系统 Go：
+直接从 [**GitHub Releases**](https://github.com/KkomaJoyCoder/fast-skills/releases/latest) 下载最新的 `.dmg` 安装包，或通过一行命令安装到 `/Applications`：
 
 ```sh
-python3 scripts/bootstrap-go.py  # 官方 SDK，校验 SHA-256，安装到 .tools/go
-make dev                       # 直接运行原生窗口
-make test                      # Go 核心、CLI、原生视图测试
-make check                     # 格式、vet、race 测试
-make build                     # CLI 和当前平台的桌面安装包
-make cross-build               # macOS Universal、Windows x64、Linux x64 包
-make e2e                       # 编译后驱动真实原生控件，使用隔离目录
-make smoke                     # 验证已构建 macOS Universal 发布包的签名、DMG 和真实窗口
+curl -fsSL https://github.com/KkomaJoyCoder/fast-skills/releases/latest/download/install.sh | sh
 ```
 
-已有合适 Go 环境时，`go run .`、`go test ./...` 和 `go tool mygo build` 可直接使用。Windows 可运行这些 Go 命令；项目内 SDK 安装脚本面向 macOS/Linux。
+安装完成后打开 `Fast Skills.app`：
+1. 在 **「托管同步」** 绑定你的个人私有 Git 仓库（支持 SSH、Access Token 钥匙串、本机 Git HTTPS 凭据）；
+2. 在 **「Agents」** 勾选需要自动挂载的本机 Agent；
+3. 点击 **「查找已有」** 合并本机分散副本，或 **「添加技能」** 粘贴本地目录 / GitHub URL / `npx skills` 命令即可开始托管。
 
-`scripts/go` 优先使用项目内 Go，并将构建和依赖缓存放在 `.tools/`。`mygo.json` 为纯原生项目配置，不构建 Web 前端。开发用 automation 插件只在 `-tags e2e` 时编入，发布包不包含控制 socket。
+---
 
-测试使用真实临时文件和本地 Git 仓库，不需要公网仓库，也不触碰真实的 Agent 技能。`FAST_SKILLS_USER_HOME` 可单独指定技能用户目录，供隔离测试使用；它不会改动操作系统的 HOME。真实窗口测试会等待一次最短的一分钟后台检查，结果及截图保存在 `.artifacts/`。
+## ⌨️ CLI 使用
 
-目录：`internal/core` 管理与文件保护，`internal/cli` 命令接口，`internal/desktop` 原生 UI 与生命周期，`cmd/fast-skills` CLI 入口，根目录 `main.go` 桌面入口。
+桌面端与 CLI 共用同一套 Go 核心与操作系统文件锁（`~/.fast-skills/.lock`），可随时混合使用：
 
-## 平台与交付范围
+```sh
+# 查看当前托管状态与未纳管技能（支持 --json）
+fast-skills list --json
 
-| 平台 | 生成物 | 本次验证 |
-| --- | --- | --- |
-| macOS Apple Silicon / Intel | Universal `.app`、`.dmg` | 两种架构编译；Apple Silicon 真实窗口与主流程验证 |
-| Windows x64 | `Fast Skills.exe` | 交叉编译、打包；未在 Windows 实机运行 |
-| Linux x64 | 可执行文件、`.deb`、`.rpm`、归档及 PKGBUILD | 交叉编译、打包；未在 Linux 桌面运行 |
+# 扫描本机真实已安装的 Code Agent
+fast-skills agent scan
 
-Linux 原生 UI 需要 GTK 3，系统托盘需要 Ayatana AppIndicator；安装包已声明依赖。Windows 优先创建软链接，无对应权限时尝试目录 junction。Windows/Linux 的路径、链接及托盘行为仍需对应系统的运行验收。Git 在各平台均需安装。
+# 一键执行多机双向同步 + Agent 自动挂载巡检
+fast-skills sync
 
-`make cross-build` 同时把各架构 CLI 放在 `build/cli/<平台-架构>/`；当前平台 CLI 为 `build/fast-skills`。
+# 快速托管 Code Agent 放入 ~/.fast-skills/skills 的新技能
+fast-skills host
 
-macOS 包当前采用本机 ad hoc 签名，未做 Developer ID 公证；Windows 安装器未生成。代码可在不同平台编译，签名、公证和各系统运行验收需分别完成。
+# 前台/守护定时同步（默认按配置间隔运行）
+fast-skills watch --interval 5
 
-原 Node 0.1.0 实现及其 37 项通过的测试已保存在 `archive/legacy-node-0.1.0.tar.gz`，供迁移对照或恢复，不参与现有构建。完整验收记录见 [docs/native-migration.md](docs/native-migration.md)。
+# 手动管理来源、安装与备份恢复
+fast-skills source add <本地目录或Git地址>
+fast-skills install <技能ID> --agent claude,kiro --adopt
+fast-skills backup list
+fast-skills backup restore <备份ID>
+```
+
+---
+
+## 🛠 本地开发
+
+环境要求：Git、**Go 1.27.3+**（项目内置 `scripts/bootstrap-go.py`，无需修改系统 Go）。
+
+```sh
+python3 scripts/bootstrap-go.py  # 可选：拉取隔离 Go SDK 至 .tools/go
+make dev                         # 启动原生桌面窗口
+make check                       # 运行 go fmt / go vet / go test -race ./...
+make build                       # 编译本机 CLI 与桌面安装包
+make cross-build                 # 交叉构建 macOS / Windows / Linux 产物
+make release                     # 签名打包并上传草稿 Release 至 GitHub
+```
+
+### 目录结构
+
+```text
+.
+├── main.go                 # 桌面应用入口
+├── cmd/fast-skills/        # CLI 入口
+├── internal/
+│   ├── core/               # 托管状态机、LWW 多机同步、Agent 探测与软链管理、日志
+│   ├── desktop/            # MyGo 原生 UI、Console 日志视图、自动更新器
+│   ├── cli/                # 命令行子命令实现
+│   └── branding/           # 图标与内嵌资源
+├── mygo.json               # MyGo 打包与自动更新配置
+├── CHANGELOG.md            # 版本变更日志
+└── AGENTS.md               # 面向 AI Code Agent 的项目工程约束
+```
+
+---
+
+## 📄 开源协议
+
+本项目基于 [MIT License](LICENSE) 开源。

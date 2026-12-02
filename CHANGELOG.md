@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.2
+
+- 仓库正式以 MIT 协议开源，应用自动更新源统一切换至主仓库 `KkomaJoyCoder/fast-skills` 的 GitHub Releases。
+- 全新改版项目 README 与开源文档，移除向导中的私人示例域名。
+
 ## 0.3.1
 
 - 收紧本机 Agent 扫描判定：只认真实已安装的 CLI 可执行程序或 macOS `.app` 应用包，不再因历史残留的空壳目录（如孤立 `~/.cursor/skills`、`~/.trae/skills`）产生误报。

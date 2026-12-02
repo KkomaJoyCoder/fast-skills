@@ -115,7 +115,7 @@ func TestVaultMultiMachineSyncAndConflict(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(localSkill, "SKILL.md"), []byte("---\nname: code-review\ndescription: v1 from A\n---\nv1\n"), 0o644)
 
 	if _, err := mgrA.ConfigureVault(ctx, VaultConfig{
-		Provider: "custom", Host: "local", Owner: "tanyy", Repo: "my-skills",
+		Provider: "custom", Host: "local", Owner: "alice", Repo: "my-skills",
 		RemoteURL: bareRepo, Branch: "main", AuthMethod: "ssh", Strategy: "safe", MachineName: "MacBook-A",
 	}); err != nil {
 		t.Fatalf("Machine A ConfigureVault: %v", err)
@@ -130,7 +130,7 @@ func TestVaultMultiMachineSyncAndConflict(t *testing.T) {
 
 	// Machine B configures the same vault and pulls automatically
 	if _, err := mgrB.ConfigureVault(ctx, VaultConfig{
-		Provider: "custom", Host: "local", Owner: "tanyy", Repo: "my-skills",
+		Provider: "custom", Host: "local", Owner: "alice", Repo: "my-skills",
 		RemoteURL: bareRepo, Branch: "main", AuthMethod: "ssh", Strategy: "safe", MachineName: "MacStudio-B",
 	}); err != nil {
 		t.Fatalf("Machine B ConfigureVault: %v", err)

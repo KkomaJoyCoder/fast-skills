@@ -1,12 +1,12 @@
 {
   "name": "Fast Skills",
   "identifier": "dev.fastskills.desktop",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "out": "build",
   "icon": "resources/icon.png",
   "updates": {
     "publicKey": "L7VUKKU/1IhnArt0cjjii9NA9WhJAMAUW7/UHCjVlls=",
-    "github": "KkomaJoyCoder/fast-skills-releases"
+    "github": "KkomaJoyCoder/fast-skills"
   },
   "macos": { "signingIdentity": "-" },
   "linux": {

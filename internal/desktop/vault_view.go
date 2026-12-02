@@ -834,7 +834,7 @@ func (a *app) vaultWizardDialog(c *ui.Context) {
 
 				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 					ui.Text(c, "服务地址").Width(64).FontSize(12.5).TextColor(colText2)
-					ui.TextInput(c.Key("wiz-host"), &w.host).Label("托管平台域名").Placeholder("github.com 或 git.code2u.cn").Grow(1).Disabled(a.busy)
+					ui.TextInput(c.Key("wiz-host"), &w.host).Label("托管平台域名").Placeholder("github.com 或 git.example.com").Grow(1).Disabled(a.busy)
 					ui.Text(c, "SSH端口").FontSize(12).TextColor(colText2)
 					ui.TextInput(c.Key("wiz-ssh-port"), &w.sshPort).Label("SSH 端口").Placeholder("22").Width(68).Disabled(a.busy)
 					if subtleButton(c, "wiz-test-ssh", "检测连接", svgRefresh, a.busy).Clicked() {
