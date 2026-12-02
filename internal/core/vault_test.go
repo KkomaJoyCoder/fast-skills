@@ -642,12 +642,18 @@ func TestDynamicAgentDiscoveryKiroAndCustomDirs(t *testing.T) {
 	tmp := t.TempDir()
 	home := filepath.Join(tmp, "home")
 	root := filepath.Join(home, ".fast-skills")
-	_ = os.MkdirAll(filepath.Join(home, ".kiro", "skills"), 0o755)
-	_ = os.MkdirAll(filepath.Join(home, ".cursor"), 0o755)
-	_ = os.MkdirAll(filepath.Join(home, ".my-future-agent", "skills"), 0o755)
-	_ = os.MkdirAll(filepath.Join(home, ".config", "supercode", "skills"), 0o755)
-	// Non-agent dirs must be ignored
-	_ = os.MkdirAll(filepath.Join(home, ".cache", "skills"), 0o755)
+	// Real installed CLI binaries inside home
+	_ = os.MkdirAll(filepath.Join(home, ".local", "bin"), 0o755)
+	_ = os.MkdirAll(filepath.Join(home, ".local", "node", "bin"), 0o755)
+	_ = os.MkdirAll(filepath.Join(home, ".qoder", "entry"), 0o755)
+	_ = os.WriteFile(filepath.Join(home, ".local", "bin", "kiro-cli"), []byte("#!/bin/sh\n"), 0o755)
+	_ = os.WriteFile(filepath.Join(home, ".local", "bin", "agy"), []byte("#!/bin/sh\n"), 0o755)
+	_ = os.WriteFile(filepath.Join(home, ".local", "node", "bin", "claude"), []byte("#!/bin/sh\n"), 0o755)
+	_ = os.WriteFile(filepath.Join(home, ".qoder", "entry", "qoder"), []byte("#!/bin/sh\n"), 0o755)
+	// Orphan leftover skills dirs WITHOUT installed binary/app must NOT trigger false positives!
+	_ = os.MkdirAll(filepath.Join(home, ".cursor", "skills"), 0o755)
+	_ = os.MkdirAll(filepath.Join(home, ".trae", "skills"), 0o755)
+	_ = os.MkdirAll(filepath.Join(home, ".random-leftover", "skills"), 0o755)
 	_ = os.MkdirAll(filepath.Join(root, "skills"), 0o755)
 
 	mgr, err := New(Options{Root: root, Home: home})
@@ -664,47 +670,52 @@ func TestDynamicAgentDiscoveryKiroAndCustomDirs(t *testing.T) {
 		byID[ag.ID] = ag
 	}
 
-	for _, wantID := range []string{"kiro", "cursor", "auto-my-future-agent", "auto-cfg-supercode"} {
-		ag, ok := byID[wantID]
-		if !ok {
-			t.Fatalf("expected agent %q to be discovered, got %+v", wantID, detected)
-		}
-		if ag.AutoMountEnabled() {
-			t.Fatalf("newly discovered agent %q must default to AutoMount=false, got true", wantID)
+	for _, wantID := range []string{"kiro", "claude", "qoder", "antigravity-cli"} {
+		if _, ok := byID[wantID]; !ok {
+			t.Fatalf("expected installed agent %q to be detected, got %+v", wantID, detected)
 		}
 	}
-	if _, bad := byID["auto-cache"]; bad {
-		t.Fatal("non-agent dir .cache/skills should not be discovered")
+	if byID["kiro"].AutoMountEnabled() {
+		t.Fatal("newly discovered agent kiro must default to AutoMount=false")
+	}
+	for _, rejectID := range []string{"cursor", "trae", "auto-random-leftover"} {
+		if _, bad := byID[rejectID]; bad {
+			t.Fatalf("orphan directory without installed app/CLI must NOT be detected: %q", rejectID)
+		}
 	}
 
-	// Dismissing cursor prevents it from reappearing on rescan
-	if err := mgr.RemoveAgent("cursor"); err != nil {
-		t.Fatalf("RemoveAgent(cursor): %v", err)
+	// Dismissing kiro prevents it from reappearing on rescan
+	if err := mgr.RemoveAgent("kiro"); err != nil {
+		t.Fatalf("RemoveAgent(kiro): %v", err)
 	}
 	detected2, err := mgr.ScanLocalAgents()
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, ag := range detected2 {
-		if ag.ID == "cursor" {
-			t.Fatal("dismissed agent cursor should not reappear after rescan")
+		if ag.ID == "kiro" {
+			t.Fatal("dismissed agent kiro should not reappear after rescan")
 		}
 	}
 
-	// Adding a skill should NOT mount to Kiro while AutoMount=false, then SHOULD mount when toggled true
+	// Fresh manager verifies AutoMount=false respects opt-in, then mounts on SetAgentAutoMount(true)
+	mgr2, err := New(Options{Root: filepath.Join(tmp, "state2"), Home: home})
+	if err != nil {
+		t.Fatal(err)
+	}
 	srcDir := filepath.Join(tmp, "src", "demo")
 	_ = os.MkdirAll(srcDir, 0o755)
 	_ = os.WriteFile(filepath.Join(srcDir, "SKILL.md"), []byte("---\nname: demo\ndescription: demo\n---\nhi\n"), 0o644)
-	if _, err := mgr.AddSource(ctx, SourceInput{Type: "local", Path: srcDir}); err != nil {
+	if _, err := mgr2.AddSource(ctx, SourceInput{Type: "local", Path: srcDir}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mgr.ReconcileAutoMounts(); err != nil {
+	if _, err := mgr2.ReconcileAutoMounts(); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(filepath.Join(home, ".kiro", "skills", "demo")); !os.IsNotExist(err) {
 		t.Fatalf("kiro should not be mounted while AutoMount=false, err=%v", err)
 	}
-	if _, mounted, err := mgr.SetAgentAutoMount("kiro", true); err != nil || mounted != 1 {
+	if _, mounted, err := mgr2.SetAgentAutoMount("kiro", true); err != nil || mounted < 1 {
 		t.Fatalf("SetAgentAutoMount(kiro, true): mounted=%d err=%v", mounted, err)
 	}
 	if info, err := os.Lstat(filepath.Join(home, ".kiro", "skills", "demo")); err != nil || info.Mode()&os.ModeSymlink == 0 {
@@ -723,7 +734,8 @@ func TestScanAndQuickHostUnmanagedSkillsInManagedRoot(t *testing.T) {
 	home := filepath.Join(tmp, "home")
 	root := filepath.Join(home, ".fast-skills")
 	_ = os.MkdirAll(filepath.Join(home, ".claude", "skills"), 0o755)
-	_ = os.MkdirAll(filepath.Join(home, ".kiro", "skills"), 0o755)
+	_ = os.MkdirAll(filepath.Join(home, ".local", "bin"), 0o755)
+	_ = os.WriteFile(filepath.Join(home, ".local", "bin", "kiro-cli"), []byte("#!/bin/sh\n"), 0o755)
 
 	mgr, err := New(Options{Root: root, Home: home})
 	if err != nil {

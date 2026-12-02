@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 )
@@ -401,67 +400,64 @@ func (m *Manager) QuickHostManagedSkills(ctx context.Context, paths []string) ([
 	return adopted, mounted, syncSummary, nil
 }
 
-// detectAgentInstalled scans the local machine to check whether a Code Agent is actually
-// present (skills dir exists, parent config root exists, active installs exist, CLI binary
-// or macOS app bundle exists, or it is a user-added custom agent).
+// detectAgentInstalled strictly verifies whether a Code Agent is actually installed
+// on this machine (active installs, real CLI executable, or macOS .app bundle).
+// Leftover directories like an orphan ~/.cursor/skills folder without Cursor installed
+// are NOT treated as detected.
 func (m *Manager) detectAgentInstalled(agent Agent) bool {
-	if agent.InstallCount > 0 || agent.Exists {
+	if agent.InstallCount > 0 {
 		return true
 	}
+	probeGlobal := isRealUserHome(m.store.Home)
 	if spec, ok := knownSpecByID(agent.ID); ok {
-		_, found := specDetectedOnHost(spec, m.store.Home, isRealUserHome(m.store.Home))
+		_, found := specDetectedOnHost(spec, m.store.Home, probeGlobal)
 		return found
 	}
-	// Check parent config directory (e.g. ~/.claude, ~/.gemini/config, ~/.gemini/antigravity-cli)
-	parent := filepath.Dir(filepath.Clean(agent.Path))
-	homeClean := filepath.Clean(m.store.Home)
-	if parent != "" && parent != homeClean && parent != filepath.Join(homeClean, ".config") && parent != string(filepath.Separator) {
-		if info, err := os.Stat(parent); err == nil && info.IsDir() {
+	switch agent.ID {
+	case "claude":
+		return hasCLIInHome(m.store.Home, "claude", probeGlobal) || hasMacApp(m.store.Home, "Claude.app", probeGlobal)
+	case "codex", "codex-legacy":
+		return hasCLIInHome(m.store.Home, "codex", probeGlobal) || hasMacApp(m.store.Home, "Codex.app", probeGlobal)
+	case "codex-plus":
+		for _, f := range []string{"config.toml", "auth.json"} {
+			if _, err := os.Stat(filepath.Join(m.store.Home, ".codex-plus", f)); err == nil {
+				return true
+			}
+		}
+		return false
+	case "antigravity":
+		return hasMacApp(m.store.Home, "Antigravity.app", probeGlobal)
+	case "antigravity-cli":
+		return hasCLIInHome(m.store.Home, "agy", probeGlobal)
+	case "qoder":
+		return hasMacApp(m.store.Home, "Qoder.app", probeGlobal) || hasCLIInHome(m.store.Home, "qoder", probeGlobal)
+	}
+	// User-added custom agents are always shown
+	return true
+}
+
+func hasCLIInHome(home, bin string, probeGlobal bool) bool {
+	if probeGlobal {
+		if _, err := exec.LookPath(bin); err == nil {
 			return true
 		}
 	}
-	// User-added custom agents (not in built-in catalog) are always shown
-	isBuiltIn := false
-	for _, def := range DefaultAgents(m.store.Home) {
-		if def.ID == agent.ID {
-			isBuiltIn = true
-			break
-		}
+	dirs := []string{
+		filepath.Join(home, ".local", "bin"),
+		filepath.Join(home, ".local", "node", "bin"),
+		filepath.Join(home, ".qoder", "entry"),
+		filepath.Join(home, ".bun", "bin"),
+		filepath.Join(home, ".volta", "bin"),
+		filepath.Join(home, ".cargo", "bin"),
+		filepath.Join(home, "go", "bin"),
 	}
-	if !isBuiltIn {
-		return true
+	if matches, err := filepath.Glob(filepath.Join(home, ".nvm", "versions", "node", "*", "bin")); err == nil {
+		dirs = append(dirs, matches...)
 	}
-	// Probe well-known CLI binaries and macOS app bundles for built-in agents
-	switch agent.ID {
-	case "claude":
-		return hasCLI(m.store.Home, "claude")
-	case "codex", "codex-legacy":
-		return hasCLI(m.store.Home, "codex")
-	case "antigravity":
-		if runtime.GOOS == "darwin" {
-			if _, err := os.Stat("/Applications/Antigravity.app"); err == nil {
-				return true
-			}
-		}
-		return hasCLI(m.store.Home, "agy")
-	case "antigravity-cli":
-		return hasCLI(m.store.Home, "agy")
-	case "qoder":
-		if runtime.GOOS == "darwin" {
-			if _, err := os.Stat("/Applications/Qoder.app"); err == nil {
-				return true
-			}
-		}
-		return hasCLI(m.store.Home, "qoder")
+	if probeGlobal {
+		dirs = append(dirs, "/opt/homebrew/bin", "/usr/local/bin")
 	}
-	return false
-}
-
-func hasCLI(home, bin string) bool {
-	if _, err := exec.LookPath(bin); err == nil {
-		return true
-	}
-	for _, dir := range []string{filepath.Join(home, ".local", "bin"), "/opt/homebrew/bin", "/usr/local/bin"} {
+	for _, dir := range dirs {
 		if info, err := os.Stat(filepath.Join(dir, bin)); err == nil && !info.IsDir() {
 			return true
 		}

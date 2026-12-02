@@ -16,7 +16,7 @@ import (
 	"fastskills/internal/core"
 )
 
-const Help = `Fast Skills 0.3.0 · 一份技能，连接所有 Agent
+const Help = `Fast Skills 0.3.1 · 一份技能，连接所有 Agent
 
   fast-skills list
   fast-skills source list

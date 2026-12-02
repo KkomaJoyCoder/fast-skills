@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.1
+
+- 收紧本机 Agent 扫描判定：只认真实已安装的 CLI 可执行程序或 macOS `.app` 应用包，不再因历史残留的空壳目录（如孤立 `~/.cursor/skills`、`~/.trae/skills`）产生误报。
+- 补全 macOS 桌面端 CLI 搜索路径（支持 `~/.local/node/bin`、`~/.qoder/entry`、`~/.nvm/versions/node/*/bin`、`~/.volta/bin`、`~/.bun/bin` 等），准确识别非标准目录安装的 Claude、Qoder、Antigravity CLI 等工具。
+
 ## 0.3.0
 
 - 统一技能托管模型：不再区分来源，托管技能按设定的分钟间隔自动双向同步，采用「最新修改优先」规则并自动留存旧版备份。
